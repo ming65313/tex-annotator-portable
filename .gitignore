@@ -1,0 +1,21 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Portable runtime & release archives (publish ZIP via GitHub Releases instead of git history)
+runtime/
+dist/
+web/vendor/katex/
+
+# Local user preferences, logs, and paper sidecar data
+user_prefs.json
+server.log
+*.annotations.json
+.tex-annotator-snapshots/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

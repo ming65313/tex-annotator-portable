@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="paper">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TeX Annotator — 论文阅读与批注工作台</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <!-- Local offline KaTeX with automatic CDN fallback -->
+  <link
+    id="katex-css"
+    rel="stylesheet"
+    href="/vendor/katex/katex.min.css"
+    onerror="this.onerror=null;this.href='https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css';"
+  />
+  <script>
+    (function loadKatex() {
+      var urls = [
+        '/vendor/katex/katex.min.js',
+        'https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js',
+        'https://unpkg.com/katex@0.16.11/dist/katex.min.js'
+      ];
+      function tryNext(idx) {
+        if (idx >= urls.length) return;
+        var s = document.createElement('script');
+        s.src = urls[idx];
+        s.onload = function () { window.dispatchEvent(new CustomEvent('katex-ready')); };
+        s.onerror = function () { tryNext(idx + 1); };
+        document.head.appendChild(s);
+      }
+      tryNext(0);
+    })();
+  </script>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btn-toggle-nav" class="icon-btn top-icon" title="展开/收起左侧文件与大纲栏">☰</button>
+        <div class="brand">
+          <span class="brand-mark">T<sub>E</sub>X</span>
+          <span class="brand-name">Annotator</span>
+        </div>
+        <div class="divider-v"></div>
+        <div class="file-crumb">
+          <span id="current-file-title" class="current-file-title">未打开文件</span>
+          <button id="btn-default-file" class="btn btn-xs btn-ghost default-star-btn" hidden title="设为每次启动默认打开的 .tex（未设置时默认打开上一次的 .tex）">☆ 设为默认</button>
+          <span id="project-info-badge" class="project-badge"></span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="undo-group">
+          <button id="btn-undo" class="btn btn-sm btn-ghost" disabled title="撤回 (Ctrl+Z)">↶ 撤回</button>
+          <button id="btn-redo" class="btn btn-sm btn-ghost" disabled title="重做 (Ctrl+Y)">↷</button>
+        </div>
+        <button id="btn-compile" class="btn btn-sm btn-ghost" title="编译当前 LaTeX 文件或清除辅助文件">▶ 编译/清理</button>
+        <button id="btn-snapshots" class="btn btn-sm btn-ghost" title="查看、对比或恢复历史版本快照（每次覆写前自动留档）">
+          历史快照<span id="snap-count-badge" class="snap-count-badge" hidden>0</span>
+        </button>
+        <div class="seg-group" id="view-mode-group" title="切换左侧视图模式">
+          <button class="seg-btn active" data-mode="render">渲染阅读</button>
+          <button class="seg-btn" data-mode="split">双栏联动</button>
+          <button class="seg-btn" data-mode="source">源码编辑</button>
+        </div>
+        <button id="btn-theme" class="btn btn-sm btn-ghost" title="切换阅读主题">主题: 纸张</button>
+        <button id="btn-refresh" class="btn btn-sm btn-ghost" title="刷新当前文件并校准批注">刷新</button>
+        <button id="btn-ai-guide" class="btn btn-sm btn-ghost" title="复制给 AI 的无侵入审读批注指令（绝不改原 .tex）">复制 AI 审读指令</button>
+        <button id="btn-toggle-ann" class="btn btn-sm btn-ghost" title="隐藏或显示右侧批注栏 (Alt+A)">隐藏批注</button>
+        <button id="btn-export" class="btn btn-sm btn-primary">导出批注</button>
+        <button id="btn-shutdown" class="btn btn-sm btn-ghost" title="关闭后台运行的本地服务进程">退出服务</button>
+      </div>
+    </header>
+
+    <!-- Rebind Banner (shown when rebinding an orphaned annotation) -->
+    <div id="rebind-banner" class="rebind-banner" hidden>
+      <span>正在重新绑定失效批注：请在左侧正文划选新位置，或点击目标段落旁的「批注」按钮。</span>
+      <button id="btn-cancel-rebind" class="btn btn-xs btn-ghost">取消重绑</button>
+    </div>
+
+    <!-- Main 3-column Workbench -->
+    <div class="workbench">
+      <!-- Left Collapsible Nav: Files + Outline -->
+      <aside id="nav-sidebar" class="nav-sidebar">
+        <div class="nav-ws-bar">
+          <span id="ws-path-label" class="ws-path" title=""></span>
+          <button id="btn-change-ws" class="btn btn-xs btn-ghost" title="切换本地论文根目录">切换目录</button>
+        </div>
+        <div class="nav-tabs-bar">
+          <div class="seg-group full-width" id="nav-tabs">
+            <button class="seg-btn active" data-nav-tab="files">文件</button>
+            <button class="seg-btn" data-nav-tab="outline">大纲</button>
+          </div>
+        </div>
+        <div id="nav-content" class="nav-content"></div>
+      </aside>
+
+      <!-- Center-Left: TeX Reader & Source Editor -->
+      <main id="left-pane" class="left-pane" data-mode="render">
+        <div id="reader-scroll" class="reader-scroll">
+          <article id="reader-content" class="reader-paper">
+            <div class="welcome-state">
+              <h2>欢迎使用 TeX Annotator</h2>
+              <p>请从左侧文件树选择一个 <code>.tex</code> 文件开始阅读与批注。</p>
+            </div>
+          </article>
+        </div>
+        <div id="source-host" class="source-host"></div>
+      </main>
+
+      <!-- Resizable Handle -->
+      <div id="split-handle" class="split-handle" title="拖动调整批注栏宽度"></div>
+
+      <!-- Right: Annotations Panel -->
+      <aside id="right-pane" class="right-pane"></aside>
+    </div>
+  </div>
+
+  <!-- Floating Popovers & Overlays -->
+  <div id="selection-popover" class="selection-popover" hidden></div>
+  <div id="ref-tooltip" class="ref-tooltip" hidden></div>
+  <div id="modal-root"></div>
+  <div id="toast-host" class="toast-host"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
