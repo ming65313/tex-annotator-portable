@@ -24,6 +24,9 @@ export const api = {
   getConfig() {
     return request('/api/config');
   },
+  getClipboard() {
+    return request('/api/clipboard');
+  },
   setWorkspace(root) {
     return request('/api/workspace', {
       method: 'POST',

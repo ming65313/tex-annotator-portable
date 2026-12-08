@@ -21,13 +21,23 @@ def sidecar_path_for(tex_file: Path) -> Path:
     return tex_file.with_name(tex_file.name + ".annotations.json")
 
 
+_SIDECAR_SHA_CACHE: dict[str, tuple[int, int, str]] = {}
+
+
 def sidecar_sha256(tex_file: Path) -> str:
-    """Return short hash of the sidecar .annotations.json (or empty string if absent)."""
+    """Return short hash of the sidecar .annotations.json (cached by mtime_ns + size)."""
     sp = sidecar_path_for(tex_file)
     if not sp.is_file():
         return ""
     try:
-        return hashlib.sha256(sp.read_bytes()).hexdigest()[:16]
+        st = sp.stat()
+        key = str(sp)
+        cached = _SIDECAR_SHA_CACHE.get(key)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+        sha = hashlib.sha256(sp.read_bytes()).hexdigest()[:16]
+        _SIDECAR_SHA_CACHE[key] = (st.st_mtime_ns, st.st_size, sha)
+        return sha
     except OSError:
         return ""
 
@@ -226,6 +236,13 @@ def _score_candidate(
     return 0.45 * p_score + 0.45 * s_score + 0.10 * prox_score
 
 
+_TOKEN_RE = re.compile(r"[A-Za-z0-9\\]{3,}|[\u4e00-\u9fff]{2,}")
+
+
+def _extract_tokens(s: str) -> set[str]:
+    return set(_TOKEN_RE.findall(s))
+
+
 def reconcile_annotations(tex_file: Path, rel_path: str, tex_content: str) -> dict[str, Any]:
     """Verify and re-anchor all annotations against the current .tex file text."""
     data = load_sidecar(tex_file, rel_path)
@@ -238,6 +255,10 @@ def reconcile_annotations(tex_file: Path, rel_path: str, tex_content: str) -> di
     lines = norm_text.split("\n")
     starts = _line_starts(norm_text)
     changed = False
+
+    # Lazily built once only if at least one annotation needs Level-3 fuzzy matching
+    norm_lines: list[str] | None = None
+    line_tokens: list[set[str]] | None = None
 
     for ann in anns:
         anchor = ann.get("anchor")
@@ -311,30 +332,66 @@ def reconcile_annotations(tex_file: Path, rel_path: str, tex_content: str) -> di
             changed = True
             continue
 
-        # Level 3: Normalized-whitespace / fuzzy line-window search
+        # Level 3: Fast token-prefiltered fuzzy search (avoids O(N) SequenceMatcher scans on large files)
         target_norm = _normalize_ws(exact_tex)
-        span_lines = max(1, old_end_line - old_start_line + 1)
+        if not target_norm:
+            if ann.get("anchorStatus") != "orphaned":
+                ann["anchorStatus"] = "orphaned"
+                changed = True
+            continue
+
+        if norm_lines is None:
+            norm_lines = [_normalize_ws(ln) for ln in lines]
+            line_tokens = [_extract_tokens(ln) for ln in norm_lines]
+
+        target_tokens = _extract_tokens(target_norm)
+        span_lines = max(1, min(12, old_end_line - old_start_line + 1))
+
+        # First check fast exact normalized containment on single lines / windows using token overlap prefilter
+        candidates: list[tuple[float, int, int]] = []
+        min_overlap = max(1, int(len(target_tokens) * 0.35)) if target_tokens else 0
+        t_len = len(target_norm)
+
+        for li in range(len(lines)):
+            if target_tokens:
+                if span_lines == 1:
+                    ov = len(target_tokens & line_tokens[li])
+                else:
+                    merged: set[str] = set()
+                    for k in range(li, min(len(lines), li + span_lines)):
+                        merged.update(line_tokens[k])
+                    ov = len(target_tokens & merged)
+                if ov < min_overlap:
+                    continue
+                score_hint = ov / len(target_tokens)
+            else:
+                if abs(li + 1 - old_start_line) > 40:
+                    continue
+                score_hint = 0.5
+            candidates.append((score_hint, li, min(len(lines), li + span_lines)))
+
+        # Only run exact SequenceMatcher on the top-10 highest token-overlap windows!
+        candidates.sort(key=lambda x: (-x[0], abs(x[1] + 1 - old_start_line)))
         best_ratio = 0.0
         best_range: tuple[int, int] | None = None
 
-        # Search line windows matching approximate span
-        window_sizes = sorted({span_lines, max(1, span_lines - 1), span_lines + 1})
-        for wsize in window_sizes:
-            for li in range(0, max(1, len(lines) - wsize + 1)):
-                chunk = "\n".join(lines[li : li + wsize])
-                chunk_norm = _normalize_ws(chunk)
-                if not chunk_norm:
-                    continue
-                if target_norm and target_norm in chunk_norm:
-                    ratio = 0.94
-                else:
-                    # Quick length filter to avoid O(N*M) blowup on large files
-                    if len(chunk_norm) > max(len(target_norm) * 4, 400):
-                        continue
-                    ratio = difflib.SequenceMatcher(None, target_norm, chunk_norm).ratio()
-                if ratio > best_ratio:
-                    best_ratio = ratio
-                    best_range = (li + 1, li + wsize)
+        for _, li, end_li in candidates[:10]:
+            chunk_norm = " ".join(norm_lines[li:end_li]).strip()
+            if not chunk_norm:
+                continue
+            if target_norm in chunk_norm:
+                best_ratio = 0.94
+                best_range = (li + 1, end_li)
+                break
+            if len(chunk_norm) > max(t_len * 4, 400):
+                continue
+            sm = difflib.SequenceMatcher(None, target_norm, chunk_norm)
+            if sm.quick_ratio() < 0.76:
+                continue
+            ratio = sm.ratio()
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_range = (li + 1, end_li)
 
         if best_ratio >= 0.76 and best_range is not None:
             new_sl, new_el = best_range
@@ -354,9 +411,31 @@ def reconcile_annotations(tex_file: Path, rel_path: str, tex_content: str) -> di
     return data
 
 
+VALID_SUGGESTION_ACTIONS = {"", "replace", "delete", "insert_after", "insert_before"}
+
+
+def _normalize_suggestion_action(action: str | None, suggested_tex: str) -> str:
+    act = (action or "").strip().lower()
+    if act in ("insert", "add", "append"):
+        act = "insert_after"
+    elif act in ("prepend",):
+        act = "insert_before"
+    elif act in ("remove", "del"):
+        act = "delete"
+    elif act in ("modify", "edit"):
+        act = "replace"
+    if act not in VALID_SUGGESTION_ACTIONS:
+        act = ""
+    if not act and suggested_tex.strip():
+        act = "replace"
+    return act
+
+
 def create_annotation(tex_file: Path, rel_path: str, payload: dict[str, Any]) -> dict[str, Any]:
     data = load_sidecar(tex_file, rel_path)
     now = _now_iso()
+    suggested = (payload.get("suggestedTeX") or "").strip()
+    action = _normalize_suggestion_action(payload.get("suggestionAction"), suggested)
     ann = {
         "id": f"ann_{uuid.uuid4().hex[:10]}",
         "file": rel_path,
@@ -368,7 +447,8 @@ def create_annotation(tex_file: Path, rel_path: str, payload: dict[str, Any]) ->
         "anchorStatus": "valid",
         "anchor": payload.get("anchor") or {},
         "body": (payload.get("body") or "").strip(),
-        "suggestedTeX": (payload.get("suggestedTeX") or "").strip(),
+        "suggestionAction": action,
+        "suggestedTeX": suggested,
         "appliedAt": None,
         "replies": [],
         "createdAt": now,
@@ -394,6 +474,7 @@ def update_annotation(
                 "anchorStatus",
                 "anchorType",
                 "author",
+                "suggestionAction",
                 "suggestedTeX",
                 "appliedAt",
             ):
@@ -406,7 +487,7 @@ def update_annotation(
 
 
 def apply_suggestion(tex_file: Path, rel_path: str, ann_id: str) -> tuple[str, dict[str, Any]]:
-    """Explicitly triggered by user: replace exactTeX with suggestedTeX in tex_file safely."""
+    """Explicitly triggered by user: apply replace / delete / insert_before / insert_after safely."""
     raw_bytes = tex_file.read_bytes()
     use_crlf = b"\r\n" in raw_bytes
     raw_text = raw_bytes.decode("utf-8", errors="replace")
@@ -423,8 +504,11 @@ def apply_suggestion(tex_file: Path, rel_path: str, ann_id: str) -> tuple[str, d
         raise KeyError(f"Annotation not found: {ann_id}")
 
     suggested = (target_ann.get("suggestedTeX") or "").replace("\r\n", "\n")
-    if not suggested.strip():
-        raise ValueError("This annotation does not contain a suggestedTeX replacement.")
+    action = _normalize_suggestion_action(target_ann.get("suggestionAction"), suggested)
+    if not action:
+        raise ValueError("This annotation does not contain an actionable suggestion.")
+    if action in ("replace", "insert_after", "insert_before") and not suggested.strip():
+        raise ValueError(f"Action '{action}' requires non-empty suggestedTeX.")
     if target_ann.get("anchorStatus") == "orphaned":
         raise ValueError("Anchor is orphaned; cannot safely auto-apply suggestion.")
 
@@ -433,14 +517,60 @@ def apply_suggestion(tex_file: Path, rel_path: str, ann_id: str) -> tuple[str, d
     so = anc.get("startOffset")
     eo = anc.get("endOffset")
 
-    if isinstance(so, int) and isinstance(eo, int) and norm_text[so:eo] == exact and exact:
-        new_norm = norm_text[:so] + suggested + norm_text[eo:]
-    else:
+    if not (isinstance(so, int) and isinstance(eo, int) and norm_text[so:eo] == exact and exact):
         idx = norm_text.find(exact) if exact else -1
         if idx == -1:
             raise ValueError("Original exactTeX no longer matches file content; please edit manually.")
         so, eo = idx, idx + len(exact)
+
+    if action == "replace":
         new_norm = norm_text[:so] + suggested + norm_text[eo:]
+        new_exact = suggested
+        new_so, new_eo = so, so + len(suggested)
+    elif action == "delete":
+        # If deleting an entire standalone line (preceded by BOF/\n and followed by \n), clean up the extra newline
+        del_start, del_end = so, eo
+        if (del_start == 0 or norm_text[del_start - 1] == "\n") and del_end < len(norm_text) and norm_text[del_end] == "\n":
+            del_end += 1
+        elif del_start > 0 and norm_text[del_start - 1] == " " and del_end < len(norm_text) and norm_text[del_end] == " ":
+            del_end += 1
+        new_norm = norm_text[:del_start] + norm_text[del_end:]
+        new_exact = exact
+        new_so, new_eo = del_start, del_start
+    elif action == "insert_after":
+        # Smart separator: if suggested looks like a new block/paragraph or starts after a line end, insert on new line
+        is_block_insert = "\n" in suggested or suggested.lstrip().startswith("\\begin{") or suggested.lstrip().startswith("\\section")
+        if is_block_insert:
+            sep = "\n\n" if (eo < len(norm_text) and norm_text[eo : eo + 1] == "\n") else "\n"
+            inserted = sep + suggested
+        else:
+            needs_space = (
+                exact
+                and not exact[-1].isspace()
+                and not suggested[0].isspace()
+                and suggested[0] not in ".,;:!?)]}，。；：！？"
+            )
+            inserted = (" " if needs_space else "") + suggested
+        new_norm = norm_text[:eo] + inserted + norm_text[eo:]
+        new_exact = suggested
+        new_so, new_eo = eo, eo + len(inserted)
+    elif action == "insert_before":
+        is_block_insert = "\n" in suggested or suggested.lstrip().startswith("\\begin{") or suggested.lstrip().startswith("\\section")
+        if is_block_insert:
+            sep = "\n\n" if (so == 0 or norm_text[so - 1] == "\n") else "\n"
+            inserted = suggested + sep
+        else:
+            needs_space = (
+                exact
+                and not exact[0].isspace()
+                and not suggested[-1].isspace()
+            )
+            inserted = suggested + (" " if needs_space else "")
+        new_norm = norm_text[:so] + inserted + norm_text[so:]
+        new_exact = suggested
+        new_so, new_eo = so, so + len(inserted)
+    else:
+        raise ValueError(f"Unsupported action: {action}")
 
     out_text = new_norm.replace("\n", "\r\n") if use_crlf else new_norm
     tmp = tex_file.with_name(tex_file.name + ".tmp_apply")
@@ -451,10 +581,11 @@ def apply_suggestion(tex_file: Path, rel_path: str, ann_id: str) -> tuple[str, d
     target_ann["status"] = "resolved"
     target_ann["appliedAt"] = now
     target_ann["updatedAt"] = now
-    target_ann["anchor"]["exactTeX"] = suggested
-    target_ann["anchor"]["exactText"] = _tex_to_plain_excerpt(suggested)
-    target_ann["anchor"]["startOffset"] = so
-    target_ann["anchor"]["endOffset"] = so + len(suggested)
+    if action != "delete":
+        target_ann["anchor"]["exactTeX"] = new_exact
+        target_ann["anchor"]["exactText"] = _tex_to_plain_excerpt(new_exact)
+    target_ann["anchor"]["startOffset"] = new_so
+    target_ann["anchor"]["endOffset"] = new_eo
     save_sidecar(tex_file, data)
 
     # Reconcile all annotations against updated text so sibling anchors shift cleanly

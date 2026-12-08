@@ -417,3 +417,13 @@ export function applyHighlightsToReader(readerEl, annotations, activeAnnId = nul
 
   return anchorDomMap;
 }
+
+/** O(1) active highlight switch without tearing down or re-walking DOM highlights. */
+export function setActiveHighlight(readerEl, activeAnnId) {
+  readerEl.querySelectorAll('.is-ann-active').forEach((el) => el.classList.remove('is-ann-active'));
+  if (!activeAnnId) return;
+  const escaped = CSS.escape(activeAnnId);
+  readerEl
+    .querySelectorAll(`[data-ann-id="${escaped}"]`)
+    .forEach((el) => el.classList.add('is-ann-active'));
+}

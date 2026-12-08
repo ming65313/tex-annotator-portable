@@ -23,6 +23,8 @@ export class TexSourceEditor {
     this.wrapEnabled = true;
     this.lineTops = [0];
     this._gutterRaf = null;
+    this._gutterTimer = null;
+    this._lastMeasuredWidth = 0;
     this._renderShell();
   }
 
@@ -63,7 +65,7 @@ export class TexSourceEditor {
 
     this.textarea.addEventListener('input', () => {
       this._updateDirty();
-      this._scheduleGutterRender();
+      this._scheduleGutterRender(180);
       if (this.onChange) this.onChange(this.textarea.value);
     });
 
@@ -113,11 +115,13 @@ export class TexSourceEditor {
       this._triggerSourceAnnotation();
     });
 
-    // Re-align wrapped line numbers whenever split pane / sidebar / window resizes or becomes visible
+    // Debounced ResizeObserver avoids rebuilding gutter 60 times/sec while dragging panes
     if (typeof ResizeObserver !== 'undefined') {
       this._resizeObserver = new ResizeObserver(() => {
-        if (this.wrapEnabled && this.textarea.clientWidth > 0) {
-          this._scheduleGutterRender();
+        if (!this.wrapEnabled) return;
+        const w = this.textarea.clientWidth;
+        if (w > 40 && Math.abs(w - this._lastMeasuredWidth) >= 2) {
+          this._scheduleGutterRender(140);
         }
       });
       this._resizeObserver.observe(this.textarea);
@@ -168,15 +172,34 @@ export class TexSourceEditor {
     this.saveBtn.disabled = !dirty;
   }
 
-  _scheduleGutterRender() {
-    if (this._gutterRaf) cancelAnimationFrame(this._gutterRaf);
-    this._gutterRaf = requestAnimationFrame(() => {
+  _scheduleGutterRender(delayMs = 0) {
+    if (this._gutterTimer) {
+      clearTimeout(this._gutterTimer);
+      this._gutterTimer = null;
+    }
+    if (this._gutterRaf) {
+      cancelAnimationFrame(this._gutterRaf);
       this._gutterRaf = null;
-      this._renderGutter();
-    });
+    }
+    const run = () => {
+      this._gutterRaf = requestAnimationFrame(() => {
+        this._gutterRaf = null;
+        this._renderGutter();
+      });
+    };
+    if (delayMs > 0) {
+      this._gutterTimer = setTimeout(() => {
+        this._gutterTimer = null;
+        run();
+      }, delayMs);
+    } else {
+      run();
+    }
   }
 
   _renderGutter() {
+    // Skip expensive mirror measurement when source editor is hidden (e.g. Render-only mode)
+    if (this.container.offsetParent === null) return;
     const lines = this.textarea.value.split('\n');
     const lineHeight = parseFloat(getComputedStyle(this.textarea).lineHeight) || 21;
     const heights = new Array(lines.length);
@@ -184,6 +207,7 @@ export class TexSourceEditor {
 
     const taWidth = this.textarea.clientWidth;
     if (this.wrapEnabled && taWidth > 40) {
+      this._lastMeasuredWidth = taWidth;
       // Measure exact wrapped height of each logical line in one single layout pass
       this.mirror.style.width = `${taWidth}px`;
       this.mirror.innerHTML = lines
@@ -200,6 +224,7 @@ export class TexSourceEditor {
       // Clear mirror DOM after measurement to keep DOM light
       this.mirror.innerHTML = '';
     } else {
+      this._lastMeasuredWidth = taWidth;
       let acc = 0;
       for (let i = 0; i < lines.length; i++) {
         heights[i] = lineHeight;

@@ -8,12 +8,14 @@ import {
   applyHighlightsToReader,
   buildAnchorFromBlock,
   buildAnchorFromSelection,
+  setActiveHighlight,
 } from './anchors.js';
 import { TexSourceEditor } from './editor.js';
 import { AnnotationsPanel, PRESET_COLORS } from './annotations-ui.js';
 import { ExportModal } from './export-modal.js';
 import { SnapshotsModal } from './snapshots-modal.js';
 import { CompileModal } from './compile-modal.js';
+import { FindBar } from './find-bar.js';
 
 const MAX_UNDO_STEPS = 50;
 
@@ -44,6 +46,7 @@ const state = {
   undoStack: [],
   redoStack: [],
   isRestoringHistory: false,
+  previewDirty: false,
 };
 
 // DOM references
@@ -60,6 +63,7 @@ const el = {
   viewModeGroup: document.getElementById('view-mode-group'),
   undoBtn: document.getElementById('btn-undo'),
   redoBtn: document.getElementById('btn-redo'),
+  findBtn: document.getElementById('btn-find'),
   compileBtn: document.getElementById('btn-compile'),
   snapshotsBtn: document.getElementById('btn-snapshots'),
   snapCountBadge: document.getElementById('snap-count-badge'),
@@ -303,6 +307,8 @@ const sourceEditor = new TexSourceEditor(el.sourceHost, {
     if (!state.currentFile || !state.fileData) return;
     const beforeTex = state.fileData.content;
     const beforeAnns = getCurrentFileAnnotationsCopy();
+    sourceEditor.saveBtn.disabled = true;
+    sourceEditor.saveBtn.textContent = '保存中...';
     try {
       const saved = await api.saveFile(state.currentFile, newContent);
       state.fileData = saved;
@@ -318,11 +324,28 @@ const sourceEditor = new TexSourceEditor(el.sourceHost, {
         beforeAnns,
         afterAnns: deepClone(saved.annotations || []),
       });
-      renderDocument();
+      if (state.viewMode === 'source') {
+        // Preview is hidden in source-only mode: defer re-render until switching back
+        state.previewDirty = true;
+        annotationsPanel.setData({
+          annotations: state.annotations,
+          katexMacros: state.parsedDoc?.macroCtx?.katexMacros || {},
+          currentFile: state.currentFile,
+          activeAnnId: state.activeAnnId,
+        });
+        updateToggleAnnButton();
+      } else {
+        const scrollTop = el.readerScroll.scrollTop;
+        renderDocument();
+        el.readerScroll.scrollTop = scrollTop;
+      }
       updateSnapshotBadge();
       showToast('已保存 .tex（旧版已自动备份至历史快照，可按 Ctrl+Z 撤回）');
     } catch (err) {
       showToast(`保存失败：${err.message}`, 'error');
+    } finally {
+      sourceEditor.saveBtn.textContent = '保存 (Ctrl+S)';
+      sourceEditor._updateDirty();
     }
   },
   onAnnotateSelection(anchorPayload) {
@@ -440,7 +463,7 @@ const annotationsPanel = new AnnotationsPanel(el.rightPane, {
     }
     state.activeAnnId = ann.id;
     annotationsPanel.setActive(ann.id, false);
-    refreshHighlightsOnly();
+    setActiveHighlight(el.readerContent, ann.id);
     scrollToAnnotationInLeft(ann);
   },
   async onJumpSource(ann) {
@@ -469,7 +492,15 @@ const annotationsPanel = new AnnotationsPanel(el.rightPane, {
       return;
     }
     const loc = ann.anchor?.startLine ? `L${ann.anchor.startLine}` : '';
-    if (!confirm(`确认采纳这条修改建议，并替换 ${ann.file} (${loc}) 中的对应片段吗？`)) {
+    const act = (ann.suggestionAction || (ann.suggestedTeX ? 'replace' : '')).toLowerCase();
+    const actLabels = {
+      replace: '修改建议（替换对应片段）',
+      delete: '删除建议（删除对应片段）',
+      insert_after: '增加建议（在锚点后插入内容）',
+      insert_before: '增加建议（在锚点前插入内容）',
+    };
+    const actLabel = actLabels[act] || '修改建议';
+    if (!confirm(`确认采纳这条${actLabel}，并更新 ${ann.file} (${loc}) 吗？\n（更新前会自动留存历史快照，且可随时按 Ctrl+Z 撤回）`)) {
       return;
     }
     const targetFile = ann.file || state.currentFile;
@@ -482,7 +513,7 @@ const annotationsPanel = new AnnotationsPanel(el.rightPane, {
       state.lastAnnSha = updated.annSha256 || '';
       await loadAnnotationsForScope(updated.annotations);
       pushHistory({
-        label: '采纳 AI 修改建议',
+        label: `采纳 AI ${act === 'delete' ? '删除' : act.startsWith('insert') ? '增加' : '修改'}建议`,
         file: targetFile,
         beforeTex,
         afterTex: updated.content,
@@ -492,7 +523,7 @@ const annotationsPanel = new AnnotationsPanel(el.rightPane, {
       sourceEditor.setContent(updated.content, state.annotations);
       renderDocument();
       updateSnapshotBadge();
-      showToast('已采纳修改并更新 .tex（旧版已自动备份，可按 Ctrl+Z 撤回）');
+      showToast('已采纳建议并更新 .tex（旧版已自动备份，可按 Ctrl+Z 撤回）');
     } catch (err) {
       showToast(`采纳失败：${err.message}`, 'error');
     }
@@ -506,6 +537,54 @@ const compileModal = new CompileModal(el.modalRoot, {
   onJumpLine(lineNo) {
     if (state.viewMode === 'render') setViewMode('split');
     sourceEditor.jumpToLine(lineNo);
+  },
+});
+
+const findBar = new FindBar(document.body, {
+  getViewMode: () => state.viewMode,
+  getReaderEl: () => el.readerContent,
+  getSourceEditor: () => sourceEditor,
+  getRawTeX: () => (sourceEditor.isDirty() ? sourceEditor.getContent() : state.fileData?.content || ''),
+  scrollPreviewToLine: (lineNo) => scrollPreviewToSourceLine(lineNo),
+  onToast: showToast,
+  async onApplyReplace(newContent, historyLabel) {
+    if (!state.currentFile || !state.fileData) return false;
+    const beforeTex = state.fileData.content;
+    const beforeAnns = getCurrentFileAnnotationsCopy();
+    try {
+      const saved = await api.saveFile(state.currentFile, newContent);
+      state.fileData = saved;
+      state.lastSha = saved.sha256;
+      state.lastAnnSha = saved.annSha256 || '';
+      await loadAnnotationsForScope(saved.annotations);
+      pushHistory({
+        label: historyLabel || '查找替换',
+        file: state.currentFile,
+        beforeTex,
+        afterTex: saved.content,
+        beforeAnns,
+        afterAnns: deepClone(saved.annotations || []),
+      });
+      sourceEditor.setContent(saved.content, state.annotations);
+      if (state.viewMode === 'source') {
+        state.previewDirty = true;
+        annotationsPanel.setData({
+          annotations: state.annotations,
+          katexMacros: state.parsedDoc?.macroCtx?.katexMacros || {},
+          currentFile: state.currentFile,
+          activeAnnId: state.activeAnnId,
+        });
+      } else {
+        const scrollTop = el.readerScroll.scrollTop;
+        renderDocument();
+        el.readerScroll.scrollTop = scrollTop;
+      }
+      updateSnapshotBadge();
+      return true;
+    } catch (err) {
+      showToast(`替换失败：${err.message}`, 'error');
+      return false;
+    }
   },
 });
 
@@ -586,6 +665,10 @@ function setViewMode(mode) {
   el.viewModeGroup.querySelectorAll('.seg-btn').forEach((b) =>
     b.classList.toggle('active', b.dataset.mode === mode)
   );
+  if (mode !== 'source' && state.previewDirty && state.fileData) {
+    state.previewDirty = false;
+    renderDocument();
+  }
   if (mode !== 'render') {
     sourceEditor._scheduleGutterRender();
   }
@@ -606,6 +689,7 @@ async function loadAnnotationsForScope(fileLevelAnns = null) {
 
 function renderDocument() {
   if (!state.fileData) return;
+  state.previewDirty = false;
   const parsed = parseLatexDocument(state.fileData.content, state.fileData.project || {});
   state.parsedDoc = parsed;
   el.readerContent.innerHTML = parsed.html;
@@ -730,7 +814,26 @@ function startWatchingFile() {
   }, 2500);
 }
 
-async function refreshTreeCounts() {
+async function refreshTreeCounts(fullReload = false) {
+  if (!fullReload && state.currentFile) {
+    // Fast O(1) in-place badge update without re-walking the workspace or rebuilding tree DOM
+    const cnt = state.annotations.filter((a) => a.file === state.currentFile).length;
+    const btn = el.navContent.querySelector(`.tree-file[data-path="${CSS.escape(state.currentFile)}"]`);
+    if (btn) {
+      let badge = btn.querySelector('.tree-ann-count');
+      if (cnt > 0) {
+        if (!badge) {
+          badge = document.createElement('span');
+          badge.className = 'tree-ann-count';
+          btn.appendChild(badge);
+        }
+        badge.textContent = String(cnt);
+      } else if (badge) {
+        badge.remove();
+      }
+    }
+    return;
+  }
   try {
     const res = await api.getTree();
     state.tree = res.tree || [];
@@ -929,7 +1032,7 @@ el.readerContent.addEventListener('click', (e) => {
     ensureAnnPaneVisible();
     state.activeAnnId = annId;
     annotationsPanel.setActive(annId, true);
-    refreshHighlightsOnly();
+    setActiveHighlight(el.readerContent, annId);
     return;
   }
 
@@ -1045,9 +1148,12 @@ el.readerScroll.addEventListener('scroll', () => {
   }
 });
 
-// Resizable Split Handle between Left Pane & Right Annotations Pane
+// Resizable Split Handle between Left Pane & Right Annotations Pane (rAF-throttled)
 (function setupResizer() {
   let dragging = false;
+  let rafId = null;
+  let pendingX = 0;
+
   el.splitHandle.addEventListener('mousedown', (e) => {
     dragging = true;
     document.body.classList.add('is-resizing');
@@ -1055,20 +1161,30 @@ el.readerScroll.addEventListener('scroll', () => {
   });
   window.addEventListener('mousemove', (e) => {
     if (!dragging) return;
-    const totalW = window.innerWidth;
-    const rightW = Math.max(300, Math.min(640, totalW - e.clientX));
-    el.rightPane.style.width = `${rightW}px`;
+    pendingX = e.clientX;
+    if (rafId) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      const rightW = Math.max(300, Math.min(640, window.innerWidth - pendingX));
+      el.rightPane.style.width = `${rightW}px`;
+    });
   });
   window.addEventListener('mouseup', () => {
     if (!dragging) return;
     dragging = false;
     document.body.classList.remove('is-resizing');
+    if (state.viewMode !== 'render') {
+      sourceEditor._scheduleGutterRender(60);
+    }
   });
 })();
 
 // Top Bar Controls
 el.navToggleBtn.addEventListener('click', () => {
   el.navSidebar.classList.toggle('collapsed');
+  if (state.viewMode !== 'render') {
+    sourceEditor._scheduleGutterRender(80);
+  }
 });
 
 document.getElementById('nav-tabs').addEventListener('click', (e) => {
@@ -1099,6 +1215,14 @@ el.defaultFileBtn.addEventListener('click', async () => {
   } catch (err) {
     showToast(`设置失败：${err.message}`, 'error');
   }
+});
+
+el.findBtn.addEventListener('click', () => {
+  if (!state.currentFile) {
+    showToast('请先打开一个 .tex 文件');
+    return;
+  }
+  findBar.open({ autoReadClipboard: true, showReplace: false });
 });
 
 el.compileBtn.addEventListener('click', () => {
@@ -1182,8 +1306,10 @@ el.aiGuideBtn.addEventListener('click', async () => {
     '2. 请把你的审读意见通过专用脚本写入批注文件，我会打开 TeX Annotator 逐条审核决定是否采纳：',
     `   （如本机无系统 python，可用便携版：${pyHint}）`,
     `   - 查看已有批注：python "${scriptPath}" list --file "${absPath}"`,
-    `   - 写入单条批注：python "${scriptPath}" add --file "${absPath}" --quote "原文精确LaTeX片段" --line 行号 --tags "审稿意见,证明细节" --color sky --body "批注内容(支持Markdown和$LaTeX$)" --suggest "可选：建议替换后的LaTeX"`,
-    `   - 批量写入批注：python "${scriptPath}" batch --file "${absPath}" --input batch.json`,
+    `   - 写入修改建议：python "${scriptPath}" add --file "${absPath}" --quote "原文精确LaTeX片段" --line 行号 --action replace --suggest "修改后的LaTeX" --tags "修改建议" --color amber --body "批注内容(支持Markdown和$LaTeX$)"`,
+    `   - 写入删除建议：python "${scriptPath}" add --file "${absPath}" --quote "要删除的精确LaTeX片段" --line 行号 --action delete --tags "精简" --color rose --body "删除理由"`,
+    `   - 写入增加建议：python "${scriptPath}" add --file "${absPath}" --quote "锚点LaTeX片段" --line 行号 --action insert_after --suggest "要插入的新LaTeX" --tags "证明细节" --color emerald --body "补充理由"（也支持 --action insert_before）`,
+    `   - 批量写入批注：python "${scriptPath}" batch --file "${absPath}" --input batch.json（JSON每项支持 action: replace|delete|insert_after|insert_before）`,
     '3. 颜色约定：rose=潜在错误/漏洞，amber=需补充说明，sky=疑问/结构建议，emerald=核验通过，violet=拓展思路。',
     `4. 详细格式见：${guidePath}`,
     '',
@@ -1203,6 +1329,21 @@ el.toggleAnnBtn.addEventListener('click', () => {
 });
 
 window.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+    const k = e.key.toLowerCase();
+    if (k === 'f' || k === 'h') {
+      if (!state.currentFile) return;
+      e.preventDefault();
+      findBar.open({ autoReadClipboard: true, showReplace: k === 'h' });
+      return;
+    }
+  }
+  if (e.key === 'F3' && findBar.isOpen) {
+    e.preventDefault();
+    if (e.shiftKey) findBar.prev();
+    else findBar.next();
+    return;
+  }
   if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'a') {
     e.preventDefault();
     applyAnnPaneVisibility(!state.annPaneHidden);
@@ -1248,7 +1389,7 @@ el.refreshBtn.addEventListener('click', async () => {
     await openFile(state.currentFile);
     showToast('已重新加载并校准批注');
   }
-  await refreshTreeCounts();
+  await refreshTreeCounts(true);
 });
 
 el.wsChangeBtn.addEventListener('click', async () => {

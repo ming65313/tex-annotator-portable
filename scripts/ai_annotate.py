@@ -8,11 +8,11 @@ Examples:
   # Add a single AI annotation
   python ai_annotate.py add ^
     --file "C:\\path\\to\\paper.tex" ^
-    --quote "For every finite model $M$, the relation holds" ^
-    --body "建议明确说明这里的有限性假设。" ^
+    --quote "For every finite model $, the relation holds" ^
+    --body "建议明确说明这里的拓扑变化是离散时间步驱动的。" ^
     --tags "审稿意见,表达清晰度" ^
     --color sky ^
-    --suggest "For every finite model $M$, the canonical relation holds"
+    --suggest "For every finite model $, the canonical relation holds"
 
   # Add a batch of annotations from a JSON file (or --stdin)
   python ai_annotate.py batch --file "C:\\path\\to\\paper.tex" --input review.json
@@ -82,6 +82,7 @@ def _add_one(
         author = f"ai:{author}"
 
     suggested = (item.get("suggest") or item.get("suggestedTeX") or "").strip()
+    action = (item.get("action") or item.get("suggestionAction") or "").strip().lower()
 
     return create_annotation(
         tex_path,
@@ -93,6 +94,7 @@ def _add_one(
             "anchorType": item.get("anchorType") or "selection",
             "anchor": anchor,
             "body": body,
+            "suggestionAction": action,
             "suggestedTeX": suggested,
         },
     )
@@ -112,7 +114,13 @@ def main() -> None:
     p_add.add_argument("--body", required=True, help="Annotation comment (supports Markdown + $LaTeX$)")
     p_add.add_argument("--tags", default="AI审读", help="Comma-separated tags")
     p_add.add_argument("--color", default="sky", choices=sorted(VALID_COLORS))
-    p_add.add_argument("--suggest", default="", help="Optional proposed replacement LaTeX")
+    p_add.add_argument(
+        "--action",
+        default="",
+        choices=["", "replace", "delete", "insert_after", "insert_before"],
+        help="Suggestion action type: replace (修改), delete (删除), insert_after (在锚点后增加), insert_before (在锚点前增加)",
+    )
+    p_add.add_argument("--suggest", default="", help="Proposed LaTeX for replace / insert_after / insert_before (omit for delete)")
     p_add.add_argument("--line", type=int, default=None, help="Optional approximate 1-based line number")
     p_add.add_argument("--author", default="ai", help="Author label (e.g. ai, ai:reviewer)")
 
@@ -163,6 +171,7 @@ def main() -> None:
                 "body": args.body,
                 "tags": args.tags,
                 "color": args.color,
+                "action": args.action,
                 "suggest": args.suggest,
                 "line": args.line,
                 "author": args.author,

@@ -417,7 +417,9 @@ export class AnnotationsPanel {
     const isActive = a.id === this.activeAnnId;
     const isEditing = a.id === this.editingId;
     const isAi = (a.author || '').toLowerCase().startsWith('ai');
-    const hasSuggestion = Boolean((a.suggestedTeX || '').trim());
+    const sugText = (a.suggestedTeX || '').trim();
+    const sugAction = (a.suggestionAction || (sugText ? 'replace' : '')).toLowerCase();
+    const hasSuggestion = Boolean(sugAction && (sugAction === 'delete' || sugText));
     const isOtherFile = this.filter.scope === 'project' && a.file && a.file !== this.currentFile;
 
     const tagsHtml = (a.tags || [])
@@ -494,25 +496,7 @@ export class AnnotationsPanel {
 
         ${
           hasSuggestion
-            ? `<div class="suggestion-box">
-                 <div class="suggestion-head">
-                   <span class="suggestion-title">修改建议（LaTeX）</span>
-                   ${
-                     a.appliedAt
-                       ? `<span class="applied-flag">✓ 已采纳</span>`
-                       : `<div class="suggestion-btns">
-                            <button class="btn btn-xs btn-ghost" data-act="copy-suggest" title="复制建议代码">复制</button>
-                            <button class="btn btn-xs btn-primary" data-act="apply-suggest" title="仅在你确认后替换原 .tex 对应片段">采纳修改</button>
-                          </div>`
-                   }
-                 </div>
-                 ${
-                   !a.appliedAt && anc.exactTeX
-                     ? `<pre class="diff-line diff-del">- ${escapeHtml(anc.exactTeX)}</pre>`
-                     : ''
-                 }
-                 <pre class="diff-line diff-add">+ ${escapeHtml(a.suggestedTeX)}</pre>
-               </div>`
+            ? this._renderSuggestionBox(a, anc, sugAction, sugText)
             : ''
         }
 
@@ -538,6 +522,53 @@ export class AnnotationsPanel {
             : ''
         }
       </article>
+    `;
+  }
+
+  _renderSuggestionBox(a, anc, action, sugText) {
+    const metaMap = {
+      replace: { badge: '修改建议', cls: 'act-replace', btn: '采纳修改', applied: '✓ 已采纳修改' },
+      delete: { badge: '删除建议', cls: 'act-delete', btn: '采纳删除', applied: '✓ 已采纳删除' },
+      insert_after: { badge: '后方增加', cls: 'act-insert', btn: '采纳增加', applied: '✓ 已采纳增加' },
+      insert_before: { badge: '前方增加', cls: 'act-insert', btn: '采纳增加', applied: '✓ 已采纳增加' },
+    };
+    const m = metaMap[action] || metaMap.replace;
+    const exact = (anc.exactTeX || '').trim();
+    let diffHtml = '';
+
+    if (action === 'delete') {
+      diffHtml = `<pre class="diff-line diff-del diff-strike">- ${escapeHtml(exact || '（删除锚定片段）')}</pre>`;
+    } else if (action === 'insert_after') {
+      diffHtml =
+        (exact ? `<pre class="diff-line diff-ctx">  ${escapeHtml(exact.slice(-140))}</pre>` : '') +
+        `<pre class="diff-line diff-add">+ ${escapeHtml(sugText)}</pre>`;
+    } else if (action === 'insert_before') {
+      diffHtml =
+        `<pre class="diff-line diff-add">+ ${escapeHtml(sugText)}</pre>` +
+        (exact ? `<pre class="diff-line diff-ctx">  ${escapeHtml(exact.slice(0, 140))}</pre>` : '');
+    } else {
+      diffHtml =
+        (!a.appliedAt && exact ? `<pre class="diff-line diff-del">- ${escapeHtml(exact)}</pre>` : '') +
+        `<pre class="diff-line diff-add">+ ${escapeHtml(sugText)}</pre>`;
+    }
+
+    return `
+      <div class="suggestion-box">
+        <div class="suggestion-head">
+          <span class="suggestion-title">
+            <span class="sug-act-badge ${m.cls}">${m.badge}</span>
+          </span>
+          ${
+            a.appliedAt
+              ? `<span class="applied-flag">${m.applied}</span>`
+              : `<div class="suggestion-btns">
+                   ${sugText ? `<button class="btn btn-xs btn-ghost" data-act="copy-suggest" title="复制建议代码">复制</button>` : ''}
+                   <button class="btn btn-xs ${action === 'delete' ? 'btn-danger-sm' : 'btn-primary'}" data-act="apply-suggest" title="仅在你确认后执行此改动">${m.btn}</button>
+                 </div>`
+          }
+        </div>
+        ${diffHtml}
+      </div>
     `;
   }
 

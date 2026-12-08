@@ -27,6 +27,7 @@ VISIBLE_EXTS = {".tex", ".bib", ".sty", ".cls"}
 class WorkspaceManager:
     def __init__(self, root: Path):
         self.root = root.resolve()
+        self._stat_cache: dict[str, tuple[int, int, str]] = {}
 
     def set_root(self, new_root: str) -> Path:
         p = Path(new_root).expanduser().resolve()
@@ -131,13 +132,19 @@ class WorkspaceManager:
         p = self.resolve_safe(rel_path)
         if not p.is_file():
             raise FileNotFoundError(f"File not found: {rel_path}")
-        raw_bytes = p.read_bytes()
         stat = p.stat()
+        key = str(p)
+        cached = self._stat_cache.get(key)
+        if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+            sha = cached[2]
+        else:
+            sha = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+            self._stat_cache[key] = (stat.st_mtime_ns, stat.st_size, sha)
         return {
             "path": self.to_rel(p),
             "mtime": stat.st_mtime,
             "size": stat.st_size,
-            "sha256": hashlib.sha256(raw_bytes).hexdigest()[:16],
+            "sha256": sha,
         }
 
     def write_file(self, rel_path: str, content: str) -> dict[str, Any]:

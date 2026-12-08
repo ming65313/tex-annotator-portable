@@ -328,7 +328,7 @@ body.is-resizing {
   overflow: hidden;
 }
 
-/* Left Collapsible Nav */
+/* Left Collapsible Nav (no width transition so toggling never triggers multi-frame KaTeX reflows) */
 .nav-sidebar {
   width: 246px;
   flex-shrink: 0;
@@ -336,13 +336,12 @@ body.is-resizing {
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  transition: width 0.18s ease;
   overflow: hidden;
+  contain: layout style;
 }
 
 .nav-sidebar.collapsed {
-  width: 0;
-  border-right: none;
+  display: none;
 }
 
 .nav-ws-bar {
@@ -569,6 +568,7 @@ body.is-resizing {
   overflow-y: auto;
   padding: 28px 34px 96px;
   background: var(--bg-app);
+  contain: layout style;
 }
 
 .reader-paper {
@@ -645,11 +645,12 @@ body.is-resizing {
   color: var(--text-muted);
 }
 
-/* Paper Blocks & Gutter Actions */
+/* Paper Blocks & Gutter Actions (content-visibility skips offscreen KaTeX layout/paint!) */
 .tex-block {
   position: relative;
   border-radius: 6px;
-  transition: background 0.16s, box-shadow 0.2s;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
 }
 
 .tex-block:hover > .block-gutter-actions {
@@ -1172,6 +1173,7 @@ mark.ann-highlight.is-resolved {
   flex-direction: column;
   min-width: 0;
   background: var(--bg-paper);
+  contain: layout style;
 }
 
 .source-toolbar {
@@ -1329,6 +1331,7 @@ mark.ann-highlight.is-resolved {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  contain: layout style;
 }
 
 .right-pane.is-hidden,
@@ -1765,12 +1768,54 @@ mark.ann-highlight.is-resolved {
   border-bottom: 1px dashed var(--border);
 }
 
+.diff-strike {
+  text-decoration: line-through;
+}
+
+.diff-ctx {
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  border-bottom: 1px dashed var(--border);
+}
+
 .diff-add {
   background: rgba(31, 157, 108, 0.12);
   color: #157550;
 }
 
-[data-theme="dark"] .diff-add {
+.sug-act-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+
+.sug-act-badge.act-replace {
+  background: rgba(226, 157, 28, 0.2);
+  color: #b45309;
+}
+
+.sug-act-badge.act-delete {
+  background: rgba(217, 70, 95, 0.16);
+  color: var(--danger);
+}
+
+.sug-act-badge.act-insert {
+  background: rgba(31, 157, 108, 0.16);
+  color: #157550;
+}
+
+.btn-danger-sm {
+  background: var(--danger);
+  color: #fff;
+}
+
+.btn-danger-sm:hover {
+  filter: brightness(1.08);
+}
+
+[data-theme="dark"] .diff-add,
+[data-theme="dark"] .sug-act-badge.act-insert {
   color: #5ee2a8;
 }
 
@@ -2573,4 +2618,98 @@ mark.ann-highlight.is-resolved {
 
 .toast-error {
   background: var(--danger);
+}
+
+/* ---------- Floating Find & Replace Bar (Ctrl+F / Ctrl+H) ---------- */
+
+.find-bar {
+  position: fixed;
+  top: 56px;
+  right: 22px;
+  z-index: 95;
+  width: min(560px, calc(100vw - 32px));
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: var(--shadow-md);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.find-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.find-expand-btn {
+  width: 22px;
+  height: 24px;
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.replace-spacer {
+  width: 22px;
+  flex-shrink: 0;
+}
+
+.find-input {
+  flex: 1;
+  min-width: 120px;
+  background: var(--bg-paper);
+  border: 1px solid var(--border);
+  color: var(--text-main);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12.5px;
+  outline: none;
+}
+
+.find-input:focus {
+  border-color: var(--accent);
+}
+
+.find-count {
+  font-family: Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  min-width: 48px;
+  text-align: right;
+}
+
+.find-mode-hint {
+  font-size: 10.5px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.find-opt {
+  font-family: Consolas, monospace;
+  font-weight: 600;
+}
+
+.find-nav-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+mark.find-hit {
+  background: rgba(250, 204, 21, 0.45);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+mark.find-hit.is-current {
+  background: #f97316;
+  color: #fff;
+  box-shadow: 0 0 0 2px rgba(249, 115, 22, 0.35);
 }

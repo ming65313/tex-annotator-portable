@@ -55,7 +55,7 @@ from backend.snapshots import (
 from backend.tex_meta import collect_project_context
 from backend.workspace import WorkspaceManager
 
-SERVER_VERSION = "2026.12.07.3"
+SERVER_VERSION = "2026.12.07.6"
 WEB_DIR = APP_DIR / "web"
 
 EXTRA_MIMES = {
@@ -84,6 +84,46 @@ class AppState:
         self.startup_source = startup_source
         self.prefs = prefs or PrefsStore(APP_DIR)
         self.lock = threading.Lock()
+
+
+def _read_windows_clipboard(max_chars: int = 300) -> str:
+    """Fast, zero-subprocess Win32 CF_UNICODETEXT clipboard reader."""
+    if os.name != "nt":
+        return ""
+    import ctypes
+
+    CF_UNICODETEXT = 13
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = ctypes.c_int
+    user32.GetClipboardData.argtypes = [ctypes.c_uint]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = ctypes.c_int
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = ctypes.c_int
+
+    if not user32.OpenClipboard(None):
+        return ""
+    try:
+        handle = user32.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            return ""
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return ""
+        try:
+            text = ctypes.wstring_at(ptr)
+            return text[:max_chars] if text else ""
+        finally:
+            kernel32.GlobalUnlock(handle)
+    except Exception:
+        return ""
+    finally:
+        user32.CloseClipboard()
 
 
 def make_handler(state: AppState):
@@ -147,6 +187,10 @@ def make_handler(state: AppState):
             qs = urllib.parse.parse_qs(parsed.query)
 
             try:
+                if path == "/api/clipboard":
+                    self._send_json({"text": _read_windows_clipboard()})
+                    return
+
                 if path == "/api/config":
                     has_local_katex = (WEB_DIR / "vendor" / "katex" / "katex.min.js").is_file()
                     prefs = state.prefs.load()

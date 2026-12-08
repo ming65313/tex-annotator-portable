@@ -158,10 +158,23 @@ export function buildMacroContext(projectMacros = []) {
       ensureMathMacros.set(mc.name, body);
     }
   }
-  return { katexMacros, ensureMathMacros };
+  // Compact signature of active macro definitions for KaTeX render cache invalidation
+  let sigHash = 5381;
+  for (const [k, v] of Object.entries(katexMacros)) {
+    const pair = k + '=' + v + ';';
+    for (let i = 0; i < pair.length; i++) {
+      sigHash = ((sigHash << 5) + sigHash + pair.charCodeAt(i)) >>> 0;
+    }
+  }
+  const macroSig = sigHash.toString(36);
+  Object.defineProperty(katexMacros, '__sig', { value: macroSig, enumerable: false });
+  return { katexMacros, ensureMathMacros, macroSig };
 }
 
-/** Render a math string with KaTeX (with smart fallbacks). */
+const KATEX_CACHE = new Map();
+const KATEX_CACHE_LIMIT = 15000;
+
+/** Render a math string with KaTeX (with in-memory cache + smart fallbacks). */
 export function renderKatex(mathTex, displayMode, katexMacros) {
   let cleaned = mathTex
     .replace(/\\label\{[^}]*\}/g, '')
@@ -177,6 +190,13 @@ export function renderKatex(mathTex, displayMode, katexMacros) {
     return `<code class="katex-unavailable">${escapeHtml(cleaned)}</code>`;
   }
 
+  const sig = (katexMacros && katexMacros.__sig) || '0';
+  const cacheKey = `${sig}|${displayMode ? 'D' : 'I'}|${cleaned}`;
+  const cached = KATEX_CACHE.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+
   const opts = {
     displayMode,
     throwOnError: false,
@@ -185,8 +205,9 @@ export function renderKatex(mathTex, displayMode, katexMacros) {
     macros: { ...katexMacros },
   };
 
+  let html;
   try {
-    return katex.renderToString(cleaned, opts);
+    html = katex.renderToString(cleaned, opts);
   } catch {
     // Fallback: convert align/align*/gather/gather* -> aligned/gathered
     try {
@@ -197,11 +218,22 @@ export function renderKatex(mathTex, displayMode, katexMacros) {
         .replace(/\\end\{gather\*?\}/g, '\\end{gathered}')
         .replace(/\\begin\{equation\*?\}/g, '')
         .replace(/\\end\{equation\*?\}/g, '');
-      return katex.renderToString(alt, opts);
+      html = katex.renderToString(alt, opts);
     } catch {
-      return `<code class="math-fallback">${escapeHtml(cleaned)}</code>`;
+      html = `<code class="math-fallback">${escapeHtml(cleaned)}</code>`;
     }
   }
+
+  if (KATEX_CACHE.size >= KATEX_CACHE_LIMIT) {
+    // Evict oldest ~25% entries cleanly
+    let drop = KATEX_CACHE_LIMIT >> 2;
+    for (const k of KATEX_CACHE.keys()) {
+      KATEX_CACHE.delete(k);
+      if (--drop <= 0) break;
+    }
+  }
+  KATEX_CACHE.set(cacheKey, html);
+  return html;
 }
 
 /** Extract header metadata (\title, \author, \addauthor, \keywords, \date, \titlethanks). */
@@ -1154,9 +1186,19 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
       }
     };
 
+    // Sticky ('y') regexes avoid O(N^2) slice.slice(pos) string copying on large .tex files
+    const reBlankLine = /[ \t]*\n/y;
+    const reHorizWs = /[ \t]+/y;
+    const reMetaCmd = /\\(title|author|date|titlerunning|authorrunning|titlethanks|keywords|addcontentsline)\b/y;
+    const reSecCmd = /\\(part|section|subsection|subsubsection|paragraph)(\*?)(?:\[[^\]]*\])?\s*\{/y;
+    const reLabelAt = /\\label\{([^}]+)\}/y;
+    const reBeginEnv = /\\begin\{([^}]+)\}/y;
+    const reInputCmd = /\\(input|include)\{([^}]+)\}/y;
+
     while (pos < n) {
       // A blank line ends the current paragraph (while a %-comment-only line in LaTeX does not)
-      const blankLineMatch = slice.slice(pos).match(/^[ \t]*\n/);
+      reBlankLine.lastIndex = pos;
+      const blankLineMatch = reBlankLine.exec(slice);
       if (blankLineMatch) {
         const origLineSeg = normTex.slice(baseOffset + pos, baseOffset + pos + blankLineMatch[0].length);
         const isCommentOnlyLine = origLineSeg.includes('%');
@@ -1168,7 +1210,8 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
       }
 
       // Skip leading horizontal spaces before checking block-level constructs
-      const wsMatch = slice.slice(pos).match(/^[ \t]+/);
+      reHorizWs.lastIndex = pos;
+      const wsMatch = reHorizWs.exec(slice);
       const peekPos = wsMatch ? pos + wsMatch[0].length : pos;
       if (peekPos >= n) {
         closeParaIfOpen();
@@ -1176,9 +1219,8 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
       }
 
       // 0. Skip front-matter declarations placed inside \begin{document} (already rendered in paper-header)
-      const metaCmdMatch = slice
-        .slice(peekPos)
-        .match(/^\\(title|author|date|titlerunning|authorrunning|titlethanks|keywords|addcontentsline)\b/);
+      reMetaCmd.lastIndex = peekPos;
+      const metaCmdMatch = slice.charCodeAt(peekPos) === 92 ? reMetaCmd.exec(slice) : null;
       if (metaCmdMatch) {
         let p = skipWs(slice, peekPos + metaCmdMatch[0].length);
         const expectedArgs = metaCmdMatch[1] === 'addcontentsline' ? 3 : 1;
@@ -1196,9 +1238,8 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
       }
 
       // 1. Part / Section / Subsection / Subsubsection / Paragraph headings
-      const secMatch = slice
-        .slice(peekPos)
-        .match(/^\\(part|section|subsection|subsubsection|paragraph)(\*?)(?:\[[^\]]*\])?\s*\{/);
+      reSecCmd.lastIndex = peekPos;
+      const secMatch = slice.charCodeAt(peekPos) === 92 ? reSecCmd.exec(slice) : null;
       if (secMatch) {
         closeParaIfOpen();
         const kind = secMatch[1];
@@ -1210,7 +1251,8 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
           // Look ahead for immediate \label{...}
           let labelKey = '';
           const afterWs = skipWs(slice, endPos);
-          const lm = slice.slice(afterWs).match(/^\\label\{([^}]+)\}/);
+          reLabelAt.lastIndex = afterWs;
+          const lm = reLabelAt.exec(slice);
           if (lm) {
             labelKey = lm[1].trim();
             endPos = afterWs + lm[0].length;
@@ -1329,7 +1371,8 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
       }
 
       // 3. \begin{env} ... \end{env}
-      const envMatch = slice.slice(peekPos).match(/^\\begin\{([^}]+)\}/);
+      reBeginEnv.lastIndex = peekPos;
+      const envMatch = slice.charCodeAt(peekPos) === 92 ? reBeginEnv.exec(slice) : null;
       if (envMatch) {
         const envName = envMatch[1].trim();
         const bodyStartLocal = peekPos + envMatch[0].length;
@@ -1549,7 +1592,8 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
       }
 
       // 4. \input{...} / \include{...} directive card (clickable to open child file!)
-      const inpMatch = slice.slice(peekPos).match(/^\\(input|include)\{([^}]+)\}/);
+      reInputCmd.lastIndex = peekPos;
+      const inpMatch = slice.charCodeAt(peekPos) === 92 ? reInputCmd.exec(slice) : null;
       if (inpMatch) {
         closeParaIfOpen();
         const target = inpMatch[2].trim();
