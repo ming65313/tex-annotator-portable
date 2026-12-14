@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -156,5 +157,15 @@ class WorkspaceManager:
                 content = content.replace("\n", "\r\n")
         tmp = p.with_name(p.name + ".tmp_save")
         tmp.write_bytes(content.encode("utf-8"))
-        os.replace(tmp, p)
+        last_err: Exception | None = None
+        for attempt in range(6):
+            try:
+                os.replace(tmp, p)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.06 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
         return self.read_file(self.to_rel(p))

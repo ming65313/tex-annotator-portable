@@ -11,6 +11,11 @@ function escapeHtml(str) {
     .replace(/>/g, '&gt;');
 }
 
+/** Normalize CRLF/CR to LF to match HTML <textarea>.value normalization per spec. */
+function normalizeEol(text) {
+  return String(text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
 export class TexSourceEditor {
   constructor(containerEl, { onSave, onChange, onAnnotateSelection, onDoubleClickLine }) {
     this.container = containerEl;
@@ -137,8 +142,10 @@ export class TexSourceEditor {
   }
 
   setContent(text, annotations = []) {
-    this.originalContent = text;
-    this.textarea.value = text;
+    const norm = normalizeEol(text);
+    this.textarea.value = norm;
+    // Read back from textarea.value so originalContent matches any browser-normalized line endings 1-to-1
+    this.originalContent = this.textarea.value;
     this.setAnnotations(annotations);
     this._updateDirty();
   }
@@ -148,11 +155,11 @@ export class TexSourceEditor {
   }
 
   isDirty() {
-    return this.textarea.value !== this.originalContent;
+    return normalizeEol(this.textarea.value) !== normalizeEol(this.originalContent);
   }
 
   markSaved(newContent) {
-    this.originalContent = newContent;
+    this.originalContent = newContent !== undefined ? normalizeEol(newContent) : this.textarea.value;
     this._updateDirty();
   }
 

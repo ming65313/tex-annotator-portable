@@ -7,10 +7,25 @@ import hashlib
 import json
 import os
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+
+def _atomic_replace(tmp: Path, dest: Path, retries: int = 6) -> None:
+    """Windows-safe os.replace with brief retries for transient antivirus/editor locks."""
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        try:
+            os.replace(tmp, dest)
+            return
+        except PermissionError as exc:
+            last_err = exc
+            time.sleep(0.06 * (attempt + 1))
+    if last_err is not None:
+        raise last_err
 
 
 def _now_iso() -> str:
@@ -203,7 +218,7 @@ def save_sidecar(tex_file: Path, data: dict[str, Any]) -> None:
         return
     tmp = sp.with_name(sp.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, sp)
+    _atomic_replace(tmp, sp)
 
 
 def _score_candidate(
@@ -281,11 +296,14 @@ def reconcile_annotations(tex_file: Path, rel_path: str, tex_content: str) -> di
             continue
 
         # Level 1: Check stored exact window around old_start_line..old_end_line
-        l0 = max(1, old_start_line - 1)
-        l1 = min(len(lines), old_end_line + 1)
-        win_start = starts[l0 - 1]
-        win_end = starts[l1 - 1] + len(lines[l1 - 1])
-        local_idx = norm_text.find(exact_tex, win_start, win_end)
+        if lines and 1 <= old_start_line <= len(lines) + 2:
+            l0 = max(1, min(len(lines), old_start_line - 1))
+            l1 = max(l0, min(len(lines), old_end_line + 1))
+            win_start = starts[l0 - 1]
+            win_end = starts[l1 - 1] + len(lines[l1 - 1])
+            local_idx = norm_text.find(exact_tex, win_start, win_end)
+        else:
+            local_idx = -1
         if local_idx != -1:
             new_sl = _offset_to_line(starts, local_idx)
             new_el = _offset_to_line(starts, local_idx + max(0, len(exact_tex) - 1))
@@ -575,7 +593,7 @@ def apply_suggestion(tex_file: Path, rel_path: str, ann_id: str) -> tuple[str, d
     out_text = new_norm.replace("\n", "\r\n") if use_crlf else new_norm
     tmp = tex_file.with_name(tex_file.name + ".tmp_apply")
     tmp.write_bytes(out_text.encode("utf-8"))
-    os.replace(tmp, tex_file)
+    _atomic_replace(tmp, tex_file)
 
     now = _now_iso()
     target_ann["status"] = "resolved"
