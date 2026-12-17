@@ -55,7 +55,7 @@ from backend.snapshots import (
 from backend.tex_meta import collect_project_context
 from backend.workspace import WorkspaceManager
 
-SERVER_VERSION = "2026.12.07.7"
+SERVER_VERSION = "2026.12.07.9"
 WEB_DIR = APP_DIR / "web"
 
 EXTRA_MIMES = {

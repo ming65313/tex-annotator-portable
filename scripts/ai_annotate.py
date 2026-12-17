@@ -83,12 +83,14 @@ def _add_one(
 
     suggested = (item.get("suggest") or item.get("suggestedTeX") or "").strip()
     action = (item.get("action") or item.get("suggestionAction") or "").strip().lower()
+    priority = (item.get("priority") or "medium").strip().lower()
 
     return create_annotation(
         tex_path,
         rel_path,
         {
             "author": author,
+            "priority": priority,
             "tags": tags,
             "color": color,
             "anchorType": item.get("anchorType") or "selection",
@@ -114,6 +116,12 @@ def main() -> None:
     p_add.add_argument("--body", required=True, help="Annotation comment (supports Markdown + $LaTeX$)")
     p_add.add_argument("--tags", default="AI审读", help="Comma-separated tags")
     p_add.add_argument("--color", default="sky", choices=sorted(VALID_COLORS))
+    p_add.add_argument(
+        "--priority",
+        default="medium",
+        choices=["high", "medium", "low"],
+        help="Annotation priority: high (高/重要), medium (中/普通), low (低/次要)",
+    )
     p_add.add_argument(
         "--action",
         default="",
@@ -171,6 +179,7 @@ def main() -> None:
                 "body": args.body,
                 "tags": args.tags,
                 "color": args.color,
+                "priority": args.priority,
                 "action": args.action,
                 "suggest": args.suggest,
                 "line": args.line,

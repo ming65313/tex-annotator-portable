@@ -374,7 +374,7 @@ const annotationsPanel = new AnnotationsPanel(el.rightPane, {
       annotationsPanel.syncAlignedPositions(el.readerScroll, state.anchorDomMap)
     );
   },
-  async onCreate({ anchorType, anchor, color, tags, body }) {
+  async onCreate({ anchorType, anchor, color, priority, tags, body }) {
     if (!state.currentFile) return;
     const beforeAnns = getCurrentFileAnnotationsCopy();
     try {
@@ -383,6 +383,7 @@ const annotationsPanel = new AnnotationsPanel(el.rightPane, {
         anchorType,
         anchor,
         color,
+        priority: priority || 'medium',
         tags,
         body,
       });
@@ -409,7 +410,7 @@ const annotationsPanel = new AnnotationsPanel(el.rightPane, {
       const idx = state.annotations.findIndex((a) => a.id === ann.id);
       if (idx !== -1) state.annotations[idx] = updated;
       pushHistory({
-        label: patch.status ? '切换批注状态' : '编辑批注',
+        label: patch.status ? '切换批注状态' : patch.priority && !patch.body ? '调整批注优先级' : '编辑批注',
         file: targetFile,
         beforeAnns,
         afterAnns: deepClone(state.annotations.filter((a) => a.file === targetFile)),
@@ -1310,7 +1311,7 @@ el.aiGuideBtn.addEventListener('click', async () => {
     `   - 写入删除建议：python "${scriptPath}" add --file "${absPath}" --quote "要删除的精确LaTeX片段" --line 行号 --action delete --tags "精简" --color rose --body "删除理由"`,
     `   - 写入增加建议：python "${scriptPath}" add --file "${absPath}" --quote "锚点LaTeX片段" --line 行号 --action insert_after --suggest "要插入的新LaTeX" --tags "证明细节" --color emerald --body "补充理由"（也支持 --action insert_before）`,
     `   - 批量写入批注：python "${scriptPath}" batch --file "${absPath}" --input batch.json（JSON每项支持 action: replace|delete|insert_after|insert_before）`,
-    '3. 颜色约定：rose=潜在错误/漏洞，amber=需补充说明，sky=疑问/结构建议，emerald=核验通过，violet=拓展思路。',
+    '3. 优先级与颜色约定：支持 --priority high|medium|low（批量 JSON 中 "priority": "high"|"medium"|"low"）；rose=潜在错误/删除，amber=修改/需补充说明，sky=疑问/结构建议，emerald=新增/核验通过，violet=拓展灵感。',
     `4. 详细格式见：${guidePath}`,
     '',
     '请先重点帮我审读：（在这里写上你想让 AI 重点检查的章节、定理或问题）',

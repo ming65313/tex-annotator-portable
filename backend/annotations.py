@@ -258,8 +258,56 @@ def _extract_tokens(s: str) -> set[str]:
     return set(_TOKEN_RE.findall(s))
 
 
+def _recover_between_affixes(norm_text: str, prefix: str, suffix: str, old_start_line: int, starts: list[int]) -> tuple[int, int] | None:
+    """Recover original span between prefix and suffix when an applied edit was reverted."""
+    pre = prefix.replace("\r\n", "\n")
+    suf = suffix.replace("\r\n", "\n")
+    if not pre or not suf:
+        return None
+
+    # Find candidate suffix hits first (usually unique), disambiguated by proximity to old_start_line
+    s_hits: list[int] = []
+    for slen in (len(suf), 45, 30, 18):
+        if slen <= 0 or len(suf) < slen:
+            continue
+        sub = suf[:slen]
+        pos = 0
+        while True:
+            idx = norm_text.find(sub, pos)
+            if idx == -1:
+                break
+            s_hits.append(idx)
+            pos = idx + 1
+            if len(s_hits) >= 20:
+                break
+        if s_hits:
+            break
+    if not s_hits:
+        return None
+
+    s_hits.sort(key=lambda idx: abs(_offset_to_line(starts, idx) - old_start_line))
+
+    for s_idx in s_hits:
+        win_lo = max(0, s_idx - 8000)
+        for plen in (len(pre), 45, 30, 18):
+            if plen <= 0 or len(pre) < plen:
+                continue
+            psub = pre[-plen:]
+            p_idx = norm_text.rfind(psub, win_lo, s_idx)
+            if p_idx != -1:
+                start = p_idx + len(psub)
+                if start <= s_idx:
+                    return start, s_idx
+    return None
+
+
 def reconcile_annotations(tex_file: Path, rel_path: str, tex_content: str) -> dict[str, Any]:
-    """Verify and re-anchor all annotations against the current .tex file text."""
+    """Verify and re-anchor all annotations against the current .tex file text.
+
+    Also detects when a previously applied AI suggestion has been reverted (e.g. by
+    restoring a historical snapshot) and automatically re-opens the annotation with
+    its original pre-apply anchor!
+    """
     data = load_sidecar(tex_file, rel_path)
     anns = data.get("annotations", [])
     if not anns:
@@ -282,6 +330,59 @@ def reconcile_annotations(tex_file: Path, rel_path: str, tex_content: str) -> di
         exact_tex = (anchor.get("exactTeX") or "").replace("\r\n", "\n")
         old_start_line = int(anchor.get("startLine") or 1)
         old_end_line = int(anchor.get("endLine") or old_start_line)
+
+        # Auto-reopen previously applied suggestions if the file was reverted to a pre-apply version!
+        if ann.get("appliedAt"):
+            sug_tex = (ann.get("suggestedTeX") or "").replace("\r\n", "\n")
+            action = _normalize_suggestion_action(ann.get("suggestionAction"), sug_tex)
+            orig_tex = (anchor.get("originalTeX") or "").replace("\r\n", "\n")
+            reverted = False
+            recovered_span: tuple[int, int] | None = None
+
+            if action == "delete":
+                target_orig = orig_tex or exact_tex
+                if target_orig and target_orig in norm_text:
+                    idx = norm_text.find(target_orig)
+                    recovered_span = (idx, idx + len(target_orig))
+                    reverted = True
+            elif action in ("replace", "insert_after", "insert_before"):
+                sug_still_present = bool(sug_tex and sug_tex in norm_text)
+                if not sug_still_present:
+                    if orig_tex and orig_tex in norm_text:
+                        idx = norm_text.find(orig_tex)
+                        recovered_span = (idx, idx + len(orig_tex))
+                        reverted = True
+                    else:
+                        span = _recover_between_affixes(
+                            norm_text,
+                            anchor.get("prefix") or "",
+                            anchor.get("suffix") or "",
+                            old_start_line,
+                            starts,
+                        )
+                        if span is not None and span[1] > span[0]:
+                            cand_txt = norm_text[span[0] : span[1]]
+                            if cand_txt != sug_tex:
+                                recovered_span = span
+                                reverted = True
+
+            if reverted and recovered_span is not None:
+                so, eo = recovered_span
+                rec_tex = norm_text[so:eo]
+                anchor["exactTeX"] = rec_tex
+                anchor["exactText"] = _tex_to_plain_excerpt(rec_tex)
+                anchor["startOffset"] = so
+                anchor["endOffset"] = eo
+                anchor["startLine"] = _offset_to_line(starts, so)
+                anchor["endLine"] = _offset_to_line(starts, max(so, eo - 1))
+                anchor["prefix"] = norm_text[max(0, so - 60) : so]
+                anchor["suffix"] = norm_text[eo : min(len(norm_text), eo + 60)]
+                ann["status"] = "open"
+                ann["appliedAt"] = None
+                ann["anchorStatus"] = "valid"
+                ann["updatedAt"] = _now_iso()
+                changed = True
+                continue
 
         if not exact_tex.strip():
             # Line-only or block anchor without exactTeX
@@ -430,6 +531,16 @@ def reconcile_annotations(tex_file: Path, rel_path: str, tex_content: str) -> di
 
 
 VALID_SUGGESTION_ACTIONS = {"", "replace", "delete", "insert_after", "insert_before"}
+VALID_PRIORITIES = {"high", "medium", "low"}
+
+
+def _normalize_priority(val: str | None) -> str:
+    p = (val or "medium").strip().lower()
+    if p in ("high", "h", "p0", "p1", "高", "重要", "critical"):
+        return "high"
+    if p in ("low", "l", "p3", "低", "次要", "minor"):
+        return "low"
+    return "medium"
 
 
 def _normalize_suggestion_action(action: str | None, suggested_tex: str) -> str:
@@ -454,11 +565,13 @@ def create_annotation(tex_file: Path, rel_path: str, payload: dict[str, Any]) ->
     now = _now_iso()
     suggested = (payload.get("suggestedTeX") or "").strip()
     action = _normalize_suggestion_action(payload.get("suggestionAction"), suggested)
+    priority = _normalize_priority(payload.get("priority"))
     ann = {
         "id": f"ann_{uuid.uuid4().hex[:10]}",
         "file": rel_path,
         "author": (payload.get("author") or "user").strip(),
         "status": payload.get("status") or "open",
+        "priority": priority,
         "tags": list(payload.get("tags") or []),
         "color": payload.get("color") or "amber",
         "anchorType": payload.get("anchorType") or "selection",  # selection | block | source
@@ -485,6 +598,7 @@ def update_annotation(
         if ann.get("id") == ann_id:
             for field in (
                 "status",
+                "priority",
                 "tags",
                 "color",
                 "body",
@@ -497,7 +611,7 @@ def update_annotation(
                 "appliedAt",
             ):
                 if field in patch:
-                    ann[field] = patch[field]
+                    ann[field] = _normalize_priority(patch[field]) if field == "priority" else patch[field]
             ann["updatedAt"] = _now_iso()
             save_sidecar(tex_file, data)
             return ann
@@ -596,6 +710,9 @@ def apply_suggestion(tex_file: Path, rel_path: str, ann_id: str) -> tuple[str, d
     _atomic_replace(tmp, tex_file)
 
     now = _now_iso()
+    # Preserve pre-apply originalTeX so restoring an earlier snapshot can auto-reopen this annotation!
+    if not target_ann["anchor"].get("originalTeX"):
+        target_ann["anchor"]["originalTeX"] = exact
     target_ann["status"] = "resolved"
     target_ann["appliedAt"] = now
     target_ann["updatedAt"] = now
@@ -682,8 +799,10 @@ def export_markdown(
             loc = f"L{sl}" if sl == el else f"L{sl}-L{el}"
             tags = " / ".join(a.get("tags") or []) or "无标签"
             st = status_label.get(a.get("status", "open"), a.get("status", "open"))
+            pri_map = {"high": "🔴高", "medium": "中", "low": "低"}
+            pri = pri_map.get(_normalize_priority(a.get("priority")), "中")
             orphan = " ⚠️ 位置待重绑" if a.get("anchorStatus") == "orphaned" else ""
-            lines.append(f"### {idx}. [{st}] `{a.get('file', '')}:{loc}`（{tags}）{orphan}")
+            lines.append(f"### {idx}. [{st} | 优先级:{pri}] `{a.get('file', '')}:{loc}`（{tags}）{orphan}")
             quote = (anc.get("exactTeX") or anc.get("exactText") or "").strip()
             if quote:
                 lines.append("")
@@ -706,7 +825,14 @@ def export_ai_prompt(
     filtered = [
         a for a in annotations if (not only_open or a.get("status", "open") != "resolved")
     ]
-    filtered.sort(key=lambda a: (a.get("file") or "", int((a.get("anchor") or {}).get("startLine") or 0)))
+    pri_rank = {"high": 0, "medium": 1, "low": 2}
+    filtered.sort(
+        key=lambda a: (
+            pri_rank.get(_normalize_priority(a.get("priority")), 1),
+            a.get("file") or "",
+            int((a.get("anchor") or {}).get("startLine") or 0),
+        )
+    )
 
     lines: list[str] = [
         "请根据以下论文批注清单，逐条检查并修订对应的 LaTeX（.tex）源码。",
@@ -732,6 +858,10 @@ def export_ai_prompt(
         lines.append(f"### 修改项 {idx}")
         lines.append(f"- **文件**：`{fpath}`")
         lines.append(f"- **行号**：L{sl}-L{el}" + (f"（环境：`{env}`）" if env else "") + (f"（标签：`{lbl}`）" if lbl else ""))
+        pri_label = {"high": "高（重点）", "medium": "中", "low": "低（可选）"}.get(
+            _normalize_priority(a.get("priority")), "中"
+        )
+        lines.append(f"- **优先级**：{pri_label}")
         lines.append(f"- **分类**：{tags}")
 
         exact_tex = (anc.get("exactTeX") or "").strip()

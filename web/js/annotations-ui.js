@@ -16,6 +16,20 @@ export const PRESET_COLORS = [
   { id: 'emerald', label: '确认绿' },
   { id: 'violet', label: '灵感紫' },
 ];
+export const PRIORITY_OPTIONS = [
+  { id: 'high', label: '高', full: '高优先级（重要）', rank: 0 },
+  { id: 'medium', label: '中', full: '中优先级（普通）', rank: 1 },
+  { id: 'low', label: '低', full: '低优先级（次要）', rank: 2 },
+];
+
+function normPriority(p) {
+  return p === 'high' || p === 'low' ? p : 'medium';
+}
+
+function nextPriority(p) {
+  const cur = normPriority(p);
+  return cur === 'high' ? 'medium' : cur === 'medium' ? 'low' : 'high';
+}
 
 function formatTime(iso) {
   if (!iso) return '';
@@ -41,6 +55,8 @@ export class AnnotationsPanel {
     this.filter = {
       status: 'all', // all | open | resolved | orphaned
       author: 'all', // all | user | ai
+      priority: '', // '' | high | medium | low
+      sortBy: 'line', // line | priority
       tag: '',
       query: '',
       scope: 'file', // file | project
@@ -87,9 +103,16 @@ export class AnnotationsPanel {
 
         <div class="ann-search-row">
           <input type="search" id="ann-search-input" class="input-sm" placeholder="搜索批注或引用内容..." />
+          <select id="ann-priority-select" class="select-sm" title="按优先级筛选">
+            <option value="">全优先级</option>
+            <option value="high">仅高优先级</option>
+            <option value="medium">中优先级</option>
+            <option value="low">低优先级</option>
+          </select>
           <select id="ann-tag-select" class="select-sm" title="按标签筛选">
             <option value="">全部标签</option>
           </select>
+          <button class="btn btn-xs btn-ghost" id="ann-sort-btn" title="切换按行号排序 / 按优先级置顶排序">按行号</button>
         </div>
       </div>
 
@@ -101,7 +124,9 @@ export class AnnotationsPanel {
     this.composerHost = this.container.querySelector('#ann-composer-host');
     this.listEl = this.container.querySelector('#ann-list');
     this.searchInput = this.container.querySelector('#ann-search-input');
+    this.prioritySelect = this.container.querySelector('#ann-priority-select');
     this.tagSelect = this.container.querySelector('#ann-tag-select');
+    this.sortBtn = this.container.querySelector('#ann-sort-btn');
     this.layoutBtn = this.container.querySelector('#ann-layout-btn');
 
     this.container.querySelector('#ann-scope-group').addEventListener('click', (e) => {
@@ -141,8 +166,21 @@ export class AnnotationsPanel {
       this.renderList();
     });
 
+    this.prioritySelect.addEventListener('change', () => {
+      this.filter.priority = this.prioritySelect.value;
+      this.renderList();
+    });
+
     this.tagSelect.addEventListener('change', () => {
       this.filter.tag = this.tagSelect.value;
+      this.renderList();
+    });
+
+    this.sortBtn.addEventListener('click', () => {
+      this.filter.sortBy = this.filter.sortBy === 'line' ? 'priority' : 'line';
+      const byPri = this.filter.sortBy === 'priority';
+      this.sortBtn.classList.toggle('active', byPri);
+      this.sortBtn.textContent = byPri ? '按优先级' : '按行号';
       this.renderList();
     });
 
@@ -176,11 +214,12 @@ export class AnnotationsPanel {
     }
   }
 
-  openDraft({ anchorType, anchor, color = 'amber', initialTag = '' }) {
+  openDraft({ anchorType, anchor, color = 'amber', initialTag = '', priority = 'medium' }) {
     this.draft = {
       anchorType: anchorType || 'selection',
       anchor,
       color,
+      priority: normPriority(priority),
       tags: initialTag ? [initialTag] : ['修改建议'],
       body: '',
     };
@@ -230,11 +269,19 @@ export class AnnotationsPanel {
         `<button type="button" class="tag-chip${d.tags.includes(t) ? ' selected' : ''}" data-tag="${escapeHtml(t)}">${escapeHtml(t)}</button>`
     ).join('');
 
+    const priBtns = PRIORITY_OPTIONS.map(
+      (p) =>
+        `<button type="button" class="pri-pick-btn pri-${p.id}${d.priority === p.id ? ' selected' : ''}" data-pri="${p.id}" title="${p.full}">${p.label}</button>`
+    ).join('');
+
     this.composerHost.innerHTML = `
       <div class="ann-composer ann-color-border-${d.color}">
         <div class="composer-header">
           <span class="composer-title">新建批注 ${loc ? `<code class="loc-badge">${loc}</code>` : ''}</span>
-          <div class="color-dots">${colorDots}</div>
+          <div class="composer-head-right">
+            <div class="pri-picker" title="设置批注优先级">${priBtns}</div>
+            <div class="color-dots">${colorDots}</div>
+          </div>
         </div>
         ${
           quotePreview
@@ -265,6 +312,13 @@ export class AnnotationsPanel {
     const ta = box.querySelector('.composer-textarea');
     const previewEl = box.querySelector('.composer-preview');
     const customTagInput = box.querySelector('.custom-tag-input');
+
+    box.querySelectorAll('.pri-pick-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        d.priority = btn.dataset.pri;
+        box.querySelectorAll('.pri-pick-btn').forEach((b) => b.classList.toggle('selected', b === btn));
+      });
+    });
 
     box.querySelectorAll('.color-dot').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -334,6 +388,7 @@ export class AnnotationsPanel {
         anchorType: d.anchorType,
         anchor: d.anchor,
         color: d.color,
+        priority: d.priority,
         tags: d.tags,
         body,
       });
@@ -354,11 +409,12 @@ export class AnnotationsPanel {
   }
 
   getFilteredAnnotations() {
-    const { status, author, tag, query } = this.filter;
+    const { status, author, priority, sortBy, tag, query } = this.filter;
     const filtered = this.annotations.filter((a) => {
       const isAi = (a.author || '').toLowerCase().startsWith('ai');
       if (author === 'ai' && !isAi) return false;
       if (author === 'user' && isAi) return false;
+      if (priority && normPriority(a.priority) !== priority) return false;
       if (status === 'open' && a.status === 'resolved') return false;
       if (status === 'resolved' && a.status !== 'resolved') return false;
       if (status === 'orphaned' && a.anchorStatus !== 'orphaned') return false;
@@ -379,7 +435,13 @@ export class AnnotationsPanel {
       return true;
     });
 
+    const priRank = { high: 0, medium: 1, low: 2 };
     filtered.sort((a, b) => {
+      if (sortBy === 'priority') {
+        const pa = priRank[normPriority(a.priority)] ?? 1;
+        const pb = priRank[normPriority(b.priority)] ?? 1;
+        if (pa !== pb) return pa - pb;
+      }
       if (a.file !== b.file) return (a.file || '').localeCompare(b.file || '');
       return (Number(a.anchor?.startLine) || 0) - (Number(b.anchor?.startLine) || 0);
     });
@@ -417,6 +479,8 @@ export class AnnotationsPanel {
     const isActive = a.id === this.activeAnnId;
     const isEditing = a.id === this.editingId;
     const isAi = (a.author || '').toLowerCase().startsWith('ai');
+    const pri = normPriority(a.priority);
+    const priInfo = PRIORITY_OPTIONS.find((p) => p.id === pri) || PRIORITY_OPTIONS[1];
     const sugText = (a.suggestedTeX || '').trim();
     const sugAction = (a.suggestionAction || (sugText ? 'replace' : '')).toLowerCase();
     const hasSuggestion = Boolean(sugAction && (sugAction === 'delete' || sugText));
@@ -444,6 +508,7 @@ export class AnnotationsPanel {
     }${isOrphaned ? ' is-orphaned' : ''}" data-ann-id="${escapeHtml(a.id)}" data-file="${escapeHtml(a.file || '')}">
         <div class="ann-card-head">
           <div class="ann-card-loc">
+            <button class="pri-badge pri-${pri}" data-act="cycle-priority" title="${priInfo.full}（点击可快速切换高/中/低）">${priInfo.label}</button>
             ${isAi ? `<span class="ai-badge" title="由 AI 无侵入写入的审读批注">${escapeHtml((a.author || 'AI').toUpperCase())}</span>` : ''}
             ${isOtherFile ? `<span class="card-file-pill" title="${escapeHtml(a.file)}">${escapeHtml(a.file.split('/').pop())}</span>` : ''}
             <button class="loc-badge clickable" data-act="jump" title="跳转到正文位置">L${sl}${el}</button>
@@ -481,6 +546,12 @@ export class AnnotationsPanel {
             ? `<div class="card-edit-box">
                  <textarea class="card-edit-ta" rows="4">${escapeHtml(a.body || '')}</textarea>
                  <div class="card-edit-tags">
+                   <div class="pri-picker" title="调整优先级">
+                     ${PRIORITY_OPTIONS.map(
+                       (p) =>
+                         `<button type="button" class="pri-pick-btn pri-${p.id}${pri === p.id ? ' selected' : ''}" data-edit-pri="${p.id}">${p.label}</button>`
+                     ).join('')}
+                   </div>
                    ${PRESET_TAGS.map(
                      (t) =>
                        `<button type="button" class="tag-chip${(a.tags || []).includes(t) ? ' selected' : ''}" data-edit-tag="${escapeHtml(t)}">${escapeHtml(t)}</button>`
@@ -591,6 +662,10 @@ export class AnnotationsPanel {
         this.cb.onJumpSource?.(ann);
       });
 
+      card.querySelector('[data-act="cycle-priority"]')?.addEventListener('click', () => {
+        this.cb.onUpdate?.(ann, { priority: nextPriority(ann.priority) });
+      });
+
       card.querySelector('[data-act="toggle-status"]')?.addEventListener('click', () => {
         const nextStatus = ann.status === 'resolved' ? 'open' : 'resolved';
         this.cb.onUpdate?.(ann, { status: nextStatus });
@@ -624,12 +699,19 @@ export class AnnotationsPanel {
         this.renderList();
       });
 
+      card.querySelectorAll('[data-edit-pri]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          card.querySelectorAll('[data-edit-pri]').forEach((b) => b.classList.toggle('selected', b === btn));
+        });
+      });
+
       card.querySelectorAll('[data-edit-tag]').forEach((chip) => {
         chip.addEventListener('click', () => chip.classList.toggle('selected'));
       });
 
       card.querySelector('[data-act="save-edit"]')?.addEventListener('click', async () => {
         const ta = card.querySelector('.card-edit-ta');
+        const selectedPri = card.querySelector('[data-edit-pri].selected')?.dataset.editPri || normPriority(ann.priority);
         const selectedTags = [...card.querySelectorAll('[data-edit-tag].selected')].map(
           (b) => b.dataset.editTag
         );
@@ -638,7 +720,7 @@ export class AnnotationsPanel {
         const body = ta.value.trim();
         if (!body) return;
         this.editingId = null;
-        await this.cb.onUpdate?.(ann, { body, tags: [...selectedTags, ...customTags] });
+        await this.cb.onUpdate?.(ann, { body, priority: selectedPri, tags: [...selectedTags, ...customTags] });
       });
 
       card.querySelector('[data-act="toggle-reply"]')?.addEventListener('click', () => {
