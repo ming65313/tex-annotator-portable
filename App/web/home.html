@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><title>项目库 · TeX Annotator</title>
+<link rel="stylesheet" href="home.css">
+<body>
+<aside>
+<div class="brand"><b>T<sub>E</sub>X</b> Annotator</div>
+<section aria-label="项目操作">
+<button id="create"><span aria-hidden="true">＋</span>新建项目</button>
+<button id="pick"><span aria-hidden="true">↗</span>导入项目</button>
+</section>
+<nav><button class="active" data-filter="all">全部项目</button><button data-filter="archive">已归档</button></nav>
+<button id="libraryFolder">打开项目目录 ↗</button>
+<footer>TeX Annotator　2.0<br>本地项目库 · 桌面版</footer>
+</aside>
+<main>
+<header><h1 id="heading">全部项目</h1><input type="search" id="search" placeholder="搜索项目或主文件" aria-label="搜索项目或主文件"></header>
+<div class="cols"><span>项目名称 / 主文件</span><span>待审建议</span><span>上次打开</span><span></span></div>
+<div id="list"></div>
+</main>
+<dialog><form>
+<h2></h2><p></p><label>项目名称<input id="title" required maxlength="100" autocomplete="off"></label>
+<label id="limited" hidden><input type="checkbox" style="width:auto" id="single"> 仅导入主文件及其批注</label><article></article>
+<div class="actions"><button type="button" id="cancel">取消</button><button class="primary" type="submit">创建项目</button></div>
+</form></dialog>
+<script src="home.js"></script></body></html>

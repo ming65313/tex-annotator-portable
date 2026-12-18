@@ -1,0 +1,930 @@
+import { Review } from './review.js';
+import { versions } from './versions.js';
+import {liveResize,highlightApplied,readerHit,selectSource,revealReader,jumpToSpan,splitControl} from './position.js';
+let previewTimer;
+/**
+ * Main Application Controller for TeX Annotator.
+ */
+
+import { api } from './api.js';
+import { escapeHtml, parseLatexDocument } from './tex-parser.js';
+import { TexSourceEditor } from './editor.js';
+import { CompileModal } from './compile-modal.js';
+import { FindBar } from './find-bar.js';
+
+const state = {
+  workspaceRoot: '',
+  appDir: '',
+  tree: [],
+  currentFile: '',
+  fileData: null,
+  parsedDoc: null,
+  annotations: [],
+  viewMode: 'render', // render | source | split
+  watchTimer: null,
+  lastSha: '',
+  lastAnnSha: '',
+  navTab: 'files', // files | outline
+  theme: localStorage.getItem('tex_ann_theme') || 'paper',
+  annPaneHidden: localStorage.getItem('tex_ann_right_hidden') === '1',
+  isRestoringHistory: false,
+  previewDirty: false,
+};
+
+// DOM references
+const el = {
+  app: document.getElementById('app'),
+  navSidebar: document.getElementById('nav-sidebar'),
+  navToggleBtn: document.getElementById('btn-toggle-nav'),
+  navContent: document.getElementById('nav-content'),
+  wsPathLabel: document.getElementById('ws-path-label'),
+  wsChangeBtn: document.getElementById('btn-change-ws'),
+  fileTitle: document.getElementById('current-file-title'),
+  projectBadge: document.getElementById('project-info-badge'),
+  viewModeGroup: document.getElementById('view-mode-group'),
+  undoBtn: document.getElementById('btn-undo'),
+  redoBtn: document.getElementById('btn-redo'),
+  findBtn: document.getElementById('btn-find'),
+  compileBtn: document.getElementById('btn-compile'),
+  snapshotsBtn: document.getElementById('btn-snapshots'),
+  snapCountBadge: document.getElementById('snap-count-badge'),
+  aiGuideBtn: document.getElementById('btn-ai-guide'),
+  toggleAnnBtn: document.getElementById('btn-toggle-ann'),
+  themeBtn: document.getElementById('btn-theme'),
+  leftPane: document.getElementById('left-pane'),
+  readerScroll: document.getElementById('reader-scroll'),
+  readerContent: document.getElementById('reader-content'),
+  sourceHost: document.getElementById('source-host'),
+  splitHandle: document.getElementById('split-handle'),
+  rightPane: document.getElementById('right-pane'),
+  refTooltip: document.getElementById('ref-tooltip'),
+  modalRoot: document.getElementById('modal-root'),
+  toastHost: document.getElementById('toast-host'),
+};
+
+function showToast(msg, type = 'info') {
+  const node = document.createElement('div');
+  node.className = `toast toast-${type}`;
+  node.textContent = msg;
+  el.toastHost.appendChild(node);
+  requestAnimationFrame(() => node.classList.add('show'));
+  setTimeout(() => {
+    node.classList.remove('show');
+    setTimeout(() => node.remove(), 250);
+  }, 3000);
+}
+
+function applyTheme(theme) {
+  state.theme = theme;
+  document.documentElement.dataset.theme = theme;
+  localStorage.setItem('tex_ann_theme', theme);
+  const labels = { paper: '纸张', light: '纯白', dark: '深色' };
+  el.themeBtn.textContent = `主题: ${labels[theme] || theme}`;
+}
+
+function applyAnnPaneVisibility(hidden) {
+  state.annPaneHidden = Boolean(hidden);
+  localStorage.setItem('tex_ann_right_hidden', state.annPaneHidden ? '1' : '0');
+  el.rightPane.classList.toggle('is-hidden', state.annPaneHidden);
+  el.splitHandle.classList.toggle('is-hidden', state.annPaneHidden);
+  updateToggleAnnButton();
+  if (state.viewMode !== 'render') {
+    sourceEditor._scheduleGutterRender();
+  }
+}
+
+function updateToggleAnnButton() {
+  const count = state.annotations.length;
+  el.toggleAnnBtn.classList.toggle('active', state.annPaneHidden);
+  if (state.annPaneHidden) {
+    el.toggleAnnBtn.textContent = count > 0 ? `显示审阅 (${count})` : '显示审阅';
+  } else {
+    el.toggleAnnBtn.textContent = '隐藏审阅';
+  }
+}
+
+function ensureAnnPaneVisible() {
+  if (state.annPaneHidden) {
+    applyAnnPaneVisibility(false);
+  }
+}
+
+function scrollPreviewToSourceLine(lineNo) {
+  const ln = Number(lineNo) || 1;
+  const candidates = [...el.readerContent.querySelectorAll('[data-line-start][data-line-end]')];
+  if (!candidates.length) return;
+
+  // Prefer the narrowest (most specific) block/nested-paragraph containing lineNo
+  let best = null;
+  let bestSpan = Infinity;
+  for (const node of candidates) {
+    const s = Number(node.dataset.lineStart);
+    const e = Number(node.dataset.lineEnd);
+    if (ln >= s && ln <= e) {
+      const span = e - s;
+      if (span <= bestSpan) {
+        bestSpan = span;
+        best = node;
+      }
+    }
+  }
+
+  // Fallback: closest line start if user double-clicked a blank line or comment
+  if (!best) {
+    let minDist = Infinity;
+    for (const node of candidates) {
+      const s = Number(node.dataset.lineStart);
+      const dist = Math.abs(s - ln);
+      if (dist < minDist) {
+        minDist = dist;
+        best = node;
+      }
+    }
+  }
+
+  if (best) {
+    best.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    best.classList.remove('flash-focus');
+    void best.offsetWidth;
+    best.classList.add('flash-focus');
+    setTimeout(() => best.classList.remove('flash-focus'), 1200);
+  }
+}
+
+function updateSnapshotBadge(explicitCount = null) {
+  const count = explicitCount !== null ? explicitCount : Number(state.fileData?.snapshotCount || 0);
+  if (count > 0) {
+    el.snapCountBadge.textContent = String(count);
+    el.snapCountBadge.hidden = false;
+  } else {
+    el.snapCountBadge.hidden = true;
+  }
+}
+
+const sourceEditor = new TexSourceEditor(el.sourceHost, {
+  onChange(){
+    state.previewDirty=true;
+    clearTimeout(previewTimer);
+    previewTimer=setTimeout(()=>{
+      if(state.fileData && state.previewDirty && state.viewMode==='split')renderDocument();
+    },350);
+  },
+  async onSave(newContent) {
+    if (!state.currentFile || !state.fileData) return;
+
+
+    sourceEditor.saveBtn.disabled = true;
+    sourceEditor.saveBtn.textContent = '保存中...';
+    try {
+      const saved = await api.saveFile(state.currentFile, newContent,state.lastSha);
+      state.fileData = saved;
+      state.lastSha = saved.sha256;
+      state.lastAnnSha = saved.annSha256 || '';
+      sourceEditor.markSaved(saved.content);
+      await loadAnnotationsForScope(saved.annotations);
+
+      if (state.viewMode === 'source') {
+        // Preview is hidden in source-only mode: defer re-render until switching back
+        state.previewDirty = true;
+        annotationsPanel.setData({
+          annotations: state.annotations,
+          katexMacros: state.parsedDoc?.macroCtx?.katexMacros || {},
+          currentFile: state.currentFile,
+        });
+        updateToggleAnnButton();
+      } else {
+        const scrollTop = el.readerScroll.scrollTop;
+        renderDocument();
+        el.readerScroll.scrollTop = scrollTop;
+      }
+      updateSnapshotBadge();
+      showToast('已保存 .tex（旧版已自动备份，可按 Ctrl+Z 撤回）');
+    } catch (err) {
+      showToast(`保存失败：${err.message}`, 'error');
+    } finally {
+      sourceEditor.saveBtn.textContent = '保存 (Ctrl+S)';
+      sourceEditor._updateDirty();
+    }
+  },
+  onDoubleClickLine(lineNo,pos) {
+    if (state.viewMode === 'split') {
+      if(state.previewDirty)renderDocument();
+      if(!revealReader(el.readerScroll,state.parsedDoc,sourceEditor.getContent(),pos))scrollPreviewToSourceLine(lineNo);
+    }
+  },
+});
+
+function clean(){
+  if(sourceEditor.isDirty()){showToast('请先按 Ctrl+S 保存编辑内容','error');return false}
+  return true
+}
+async function loadAnnotationsForScope(){
+  const data=await annotationsPanel.load(state.currentFile)
+  if(!data)return
+  state.annotations=data.items.filter(a=>a.status==='pending')
+  state.lastAnnSha=data.revision
+  el.undoBtn.disabled=!data.undo
+  el.redoBtn.disabled=!data.redo
+  if(state.fileData)state.fileData.snapshotCount=data.count
+  updateSnapshotBadge(data.count)
+}
+async function refreshReview(){
+  await loadAnnotationsForScope()
+  refreshHighlightsAndPanel()
+  refreshTreeCounts()
+}
+async function run(action,options={}){
+  if(!clean()||state.isRestoringHistory)return
+  state.isRestoringHistory=true
+  try{
+    const result=await api.work({action,file:state.currentFile,...options})
+    if(action==='accept'||action==='reject'){
+      document.querySelectorAll('.jump-pulse').forEach(mark=>mark.remove())
+    }
+    if(['reject','new','version','dropVersion','fork','rebind','remove'].includes(action)){
+      await refreshReview()
+    }else{
+      const y=el.readerScroll.scrollTop
+      const sy=sourceEditor.textarea.scrollTop,sx=sourceEditor.textarea.scrollLeft
+      if(['restore','undo','redo'].includes(action))await refreshTreeCounts(true)
+      const file=action==='restore'?state.fileData.project.mainFile:state.currentFile
+      await openFile(file)
+      el.readerScroll.scrollTop=y
+      sourceEditor.textarea.scrollTop=sy
+      sourceEditor.textarea.scrollLeft=sx
+      await refreshTreeCounts()
+    }
+    return result
+  }catch(err){if(document.querySelector('dialog[open]'))alert(err.message);else showToast(err.message,'error')}
+  finally{state.isRestoringHistory=false}
+}
+const performUndo=()=>run('undo')
+async function performRedo(){
+  annotationsPanel.redoing=true
+  try{return await run('redo')}finally{annotationsPanel.redoing=false}
+}
+const annotationsPanel=new Review(el.rightPane,{
+  clean,run,toast:showToast,refresh:refreshReview,app:()=>state.appDir.replaceAll('\\','/'),
+  path:()=>state.fileData.absPath,
+  highlight(a){
+    const pos=a?.location?.pos
+    const start=Number.isInteger(pos)?reviewOffset(pos):-1
+    highlightApplied(el.readerContent,state.parsedDoc,state.previewText,start,a?.location?.quote)
+  },
+  locate(a){
+    locateReview(a)
+  }
+})
+const compileModal = new CompileModal(el.modalRoot, {
+  onToast: showToast,
+  onJumpLine(lineNo) {
+    if (state.viewMode === 'render') setViewMode('split');
+    sourceEditor.jumpToLine(lineNo);
+  },
+});
+
+const findBar = new FindBar(document.body, {
+  getViewMode: () => state.viewMode,
+  getReaderEl: () => el.readerContent,
+  getSourceEditor: () => sourceEditor,
+  getRawTeX: () => (sourceEditor.isDirty() ? sourceEditor.getContent() : state.fileData?.content || ''),
+  scrollPreviewToLine: (lineNo) => scrollPreviewToSourceLine(lineNo),
+  onToast: showToast,
+  async onApplyReplace(newContent, historyLabel) {
+    if (!state.currentFile || !state.fileData) return false;
+
+
+    try {
+      const saved = await api.saveFile(state.currentFile, newContent,state.lastSha);
+      state.fileData = saved;
+      state.lastSha = saved.sha256;
+      state.lastAnnSha = saved.annSha256 || '';
+      await loadAnnotationsForScope(saved.annotations);
+
+      sourceEditor.setContent(saved.content, state.annotations);
+      if (state.viewMode === 'source') {
+        state.previewDirty = true;
+        annotationsPanel.setData({
+          annotations: state.annotations,
+          katexMacros: state.parsedDoc?.macroCtx?.katexMacros || {},
+          currentFile: state.currentFile,
+        });
+      } else {
+        const scrollTop = el.readerScroll.scrollTop;
+        renderDocument();
+        el.readerScroll.scrollTop = scrollTop;
+      }
+      updateSnapshotBadge();
+      return true;
+    } catch (err) {
+      showToast(`替换失败：${err.message}`, 'error');
+      return false;
+    }
+  },
+});
+
+function setViewMode(mode) {
+  state.viewMode = mode;
+  el.leftPane.dataset.mode = mode;
+  el.viewModeGroup.querySelectorAll('.seg-btn').forEach((b) =>
+    b.classList.toggle('active', b.dataset.mode === mode)
+  );
+  if (mode !== 'source' && state.previewDirty && state.fileData) {
+    state.previewDirty = false;
+    renderDocument();
+  }
+  if (mode !== 'render') {
+    sourceEditor._scheduleGutterRender();
+  }
+}
+
+function renderDocument() {
+  if (!state.fileData) return;
+  state.previewDirty = false;
+  state.previewText=sourceEditor.getContent();
+  const parsed = parseLatexDocument(state.previewText, state.fileData.project || {});
+  state.parsedDoc = parsed;
+  el.readerContent.innerHTML = parsed.html;
+
+  // Render outline if active
+  if (state.navTab === 'outline') renderNavContent();
+
+  refreshHighlightsAndPanel();
+}
+
+function refreshHighlightsOnly() {
+  if (!state.parsedDoc) return;
+  const fileAnns = state.annotations.filter((a) => a.file === state.currentFile);
+  sourceEditor.setAnnotations(fileAnns);
+}
+
+function refreshHighlightsAndPanel() {
+  refreshHighlightsOnly();
+  annotationsPanel.setData({
+    annotations: state.annotations,
+    katexMacros: state.parsedDoc?.macroCtx?.katexMacros || {},
+    currentFile: state.currentFile,
+  });
+  updateToggleAnnButton();
+}
+
+const divider=splitControl(el.leftPane,document.getElementById('pane-divider'))
+let navigationEpoch=0
+function jump(start,end,outline=null){
+  navigationEpoch++
+  const text=sourceEditor.getContent()
+  const found=jumpToSpan({editor:sourceEditor,reader:el.readerScroll,parsed:state.parsedDoc,
+    text,start,end,outline,mode:state.viewMode})
+  if(!found){
+    if(state.viewMode==='render'){
+      setViewMode('split')
+      jumpToSpan({editor:sourceEditor,text,start,end,mode:'source'})
+    }
+    showToast('该位置没有可见的渲染内容，已定位到源码')
+  }
+}
+function currentPreview(){
+  if(state.previewDirty||state.previewText!==sourceEditor.getContent()){
+    clearTimeout(previewTimer)
+    renderDocument()
+  }
+}
+function reviewOffset(offset){
+  return Array.from(state.fileData.content.replace(/\r\n?/g,'\n')).slice(0,offset).join('').length
+}
+function locateReview(a){
+  currentPreview()
+  const text=state.previewText
+  const q=a.location?.quote??(a.status==='accepted'?(a.applied??a.suggest):a.quote)
+  const offset=a.location?.pos??a.anchor?.startOffset??a.pos
+  let pos=Number.isInteger(offset)?reviewOffset(offset):-1
+  if(!q && a.status==='accepted' && a.action==='delete' && pos>=0){
+    jump(Math.min(pos,text.length),Math.min(text.length,pos+1))
+    showToast('已定位到删除处附近')
+    return
+  }
+  if(!q||pos<0||text.slice(pos,pos+q.length)!==q||sourceEditor.isDirty()){
+    const first=q?text.indexOf(q):-1
+    if(first>=0&&text.lastIndexOf(q)===first)pos=first
+    else{
+      const hits=[]
+      if(q)for(let i=first;i>=0;i=text.indexOf(q,i+1)){
+        if(text.slice(0,i).endsWith(a.left||'')&&text.startsWith(a.right||'',i+q.length))hits.push(i)
+      }
+      if(hits.length===1)pos=hits[0]
+      else{
+        const line=a.location?.line||a.anchor?.startLine||a.line||1
+        const prior=text.split('\n').slice(0,line-1)
+        const at=Math.min(text.length,prior.join('\n').length+(prior.length?1:0))
+        const lineEnd=text.indexOf('\n',at)
+        jump(at,lineEnd<0?text.length:lineEnd)
+        showToast(q?'原文已变化，已定位到原行附近':'原文已删除，已定位到删除处附近')
+        return
+      }
+    }
+  }
+  jump(pos,pos+q.length)
+}
+function locateOutline(btn){
+  const {blockId,line}=btn.dataset
+  const title=btn.querySelector('.outline-title').textContent
+  currentPreview()
+  const entry=state.parsedDoc.outline.filter(o=>o.title===title)
+    .sort((a,b)=>Math.abs(a.line-line)-Math.abs(b.line-line))[0]
+  const info=state.parsedDoc.blockMap.get(entry?.id||blockId)
+  if(!info)return
+  const start=info.startOffset
+  const newline=state.previewText.indexOf('\n',start)
+  const end=entry?.kind==='theorem'||info.env==='thebibliography'?
+    Math.min(info.endOffset,newline<0?info.endOffset:newline):info.endOffset
+  el.navContent.querySelectorAll('.outline-item').forEach(item=>item.setAttribute('aria-current',String(item.dataset.blockId===info.id)))
+  jump(start,end,info)
+}
+
+async function openFile(relPath, { preserveHistory = false } = {}) {
+  if (sourceEditor.isDirty()) {
+    if (!confirm('当前源码有未保存的修改，确认切换文件并丢弃未保存内容吗？')) return;
+  }
+  try {
+    const data = await api.getFile(relPath);
+
+    state.currentFile = data.path;
+    state.fileData = data;
+    state.lastSha = data.sha256;
+    state.lastAnnSha = data.annSha256 || '';
+
+    el.fileTitle.textContent = data.path;
+    el.fileTitle.title = data.absPath;
+
+    const projFiles = data.project?.projectFiles || [];
+    const macroCount = (data.project?.macros || []).length;
+    el.projectBadge.textContent =
+      projFiles.length > 1
+        ? `多文件项目 (${projFiles.length} 文件 · ${macroCount} 宏)`
+        : `${data.lineCount} 行 · ${macroCount} 自定义宏`;
+
+    await loadAnnotationsForScope(data.annotations);
+    sourceEditor.setContent(data.content, state.annotations);
+    renderDocument();
+    renderNavContent();
+    refreshTreeCounts();
+    updateSnapshotBadge();
+    el.readerScroll.scrollTop = 0;
+
+    startWatchingFile();
+  } catch (err) {
+    showToast(`打开文件失败：${err.message}`, 'error');
+  }
+}
+
+function startWatchingFile() {
+  if (state.watchTimer) clearInterval(state.watchTimer);
+  state.watchTimer = setInterval(async () => {
+    if (!state.currentFile || state.isRestoringHistory || document.querySelector('dialog[open]')) return;
+    try {
+      const st = await api.watchFile(state.currentFile);
+      const texChanged = Boolean(st.sha256 && st.sha256 !== state.lastSha);
+      const annChanged = (st.annSha256 || '') !== state.lastAnnSha;
+
+      if (texChanged && !sourceEditor.isDirty()) {
+        const scrollTop = el.readerScroll.scrollTop;
+        const data = await api.getFile(state.currentFile);
+        state.fileData = data;
+        state.lastSha = data.sha256;
+        state.lastAnnSha = data.annSha256 || '';
+        await loadAnnotationsForScope(data.annotations);
+        sourceEditor.setContent(data.content, state.annotations);
+        renderDocument();
+        el.readerScroll.scrollTop = scrollTop;
+        showToast('检测到 .tex 被外部修改，已自动刷新并校准审阅');
+      } else if (annChanged) {
+        state.lastAnnSha = st.annSha256 || '';
+        await loadAnnotationsForScope();
+        refreshHighlightsAndPanel();
+        refreshTreeCounts();
+        showToast(`审阅已实时同步（共 ${state.annotations.length} 条）`);
+      }
+    } catch {
+      // ignore transient watch errors
+    }
+  }, 2500);
+}
+
+async function refreshTreeCounts(fullReload = false) {
+  if (!fullReload && state.currentFile) {
+    // Fast O(1) in-place badge update without re-walking the workspace or rebuilding tree DOM
+    const cnt = state.annotations.filter((a) => a.file === state.currentFile).length;
+    const btn = el.navContent.querySelector(`.tree-file[data-path="${CSS.escape(state.currentFile)}"]`);
+    if (btn) {
+      let badge = btn.querySelector('.tree-ann-count');
+      if (cnt > 0) {
+        if (!badge) {
+          badge = document.createElement('span');
+          badge.className = 'tree-ann-count';
+          btn.appendChild(badge);
+        }
+        badge.textContent = String(cnt);
+      } else if (badge) {
+        badge.remove();
+      }
+    }
+    return;
+  }
+  try {
+    const res = await api.getTree();
+    state.tree = res.tree || [];
+    if (state.navTab === 'files') renderNavContent();
+  } catch {
+    // ignore
+  }
+}
+
+// Left Navigation (Files & Outline)
+function renderNavContent() {
+  if (state.navTab === 'files') {
+    const main = state.fileData?.project?.mainFile;
+    const files = [];
+    function collect(nodes) {
+      for (const node of nodes) {
+        if (node.type === 'dir') collect(node.children);
+        else files.push(node);
+      }
+    }
+    collect(state.tree);
+    files.sort((a,b) => Number(b.path===main)-Number(a.path===main));
+    el.navContent.innerHTML = files.map(n =>
+      '<button class="tree-file'+(n.path===state.currentFile?' active':'')+'" data-path="'+escapeHtml(n.path)+'" title="'+escapeHtml(n.path)+'">'+
+      '<span class="tree-file-ext ext-tex">'+(n.path===main?'主文件':escapeHtml(n.ext.slice(1)))+'</span>'+
+      '<span class="tree-file-name">'+escapeHtml(n.path)+'</span>'+
+      (n.annotationCount?'<span class="tree-ann-count">'+n.annotationCount+'</span>':'')+'</button>'
+    ).join('');
+    el.navContent.querySelectorAll('.tree-file[data-path]').forEach((btn) => {
+      btn.addEventListener('click', () => openFile(btn.dataset.path));
+    });
+  } else {
+    const items = state.parsedDoc?.outline || [];
+    if (!items.length) {
+      el.navContent.innerHTML = '<div class="nav-empty">当前文档暂无章节或定理大纲</div>';
+      return;
+    }
+    el.navContent.innerHTML = `
+      <div class="outline-list">
+        ${items
+          .map(
+            (o) => `
+            <button class="outline-item level-${o.level} kind-${o.kind}" data-block-id="${escapeHtml(o.id)}" data-line="${o.line}" title="L${o.line}">
+              <span class="outline-title">${escapeHtml(o.title)}</span>
+              <span class="outline-line">L${o.line}</span>
+            </button>
+          `
+          )
+          .join('')}
+      </div>
+    `;
+    el.navContent.querySelectorAll('.outline-item').forEach((btn) => {
+      btn.onclick=()=>locateOutline(btn)
+
+    });
+  }
+}
+
+// Selection Floating Popover inside Reader
+el.readerContent.addEventListener('dblclick', (e) => {
+  if (state.viewMode !== 'split') return;
+  if (e.target.closest('button, a, summary')) return;
+  const targetEl = e.target.closest('[data-line-start][data-line-end]');
+  if (!targetEl) return;
+  const pair=readerHit(e,targetEl,state.parsedDoc,state.previewText);
+  window.getSelection()?.removeAllRanges();
+
+  if(!pair){sourceEditor.jumpToLine(targetEl.dataset.lineStart);return;}
+  if(state.previewDirty){
+    const before=state.previewText, after=sourceEditor.getContent();
+    let prefix=0;
+    while(prefix<Math.min(before.length,after.length)&&before[prefix]===after[prefix])prefix++;
+    if(pair.start>=prefix){
+      const diff=after.length-before.length;
+      pair.start=Math.max(prefix,pair.start+diff);
+      pair.end=Math.max(pair.start+1,pair.end+diff);
+    }
+    renderDocument();
+  }
+  selectSource(sourceEditor,pair);
+});
+
+el.readerContent.addEventListener('click', (e) => {
+  // 3. Block gutter "L123" jump to source
+  const jumpSrcBtn = e.target.closest('[data-action="jump-source"]');
+  if (jumpSrcBtn) {
+    if (state.viewMode === 'render') setViewMode('split');
+    sourceEditor.jumpToLine(jumpSrcBtn.dataset.line);
+    return;
+  }
+
+  // 4. \input{...} open child file
+  const inputBtn = e.target.closest('[data-open-input]');
+  if (inputBtn) {
+    const target = inputBtn.dataset.openInput;
+    const baseDir = state.currentFile.includes('/')
+      ? state.currentFile.slice(0, state.currentFile.lastIndexOf('/') + 1)
+      : '';
+    const candidate = target.endsWith('.tex') ? baseDir + target : baseDir + target + '.tex';
+    openFile(candidate);
+    return;
+  }
+
+  // 5. \ref / \eqref click-to-jump
+  const refLink = e.target.closest('.tex-ref');
+  if (refLink) {
+    e.preventDefault();
+    const key = refLink.dataset.refKey;
+    const entry = state.parsedDoc?.labelMap?.get(key);
+    if (entry?.blockId) {
+      const target = el.readerContent.querySelector(`[data-block-id="${CSS.escape(entry.blockId)}"]`);
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        target.classList.add('flash-focus');
+        setTimeout(() => target.classList.remove('flash-focus'), 1200);
+        return;
+      }
+    }
+    if (entry?.file && entry.file !== state.currentFile) {
+      openFile(entry.file);
+    }
+    return;
+  }
+
+  // 6. \cite click-to-jump to bibliography item
+  const citeLink = e.target.closest('.tex-cite');
+  if (citeLink) {
+    e.preventDefault();
+    const key = citeLink.dataset.citeKey;
+    const target = document.getElementById(`bib-${key}`);
+    if (target) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      target.classList.add('flash-focus');
+      setTimeout(() => target.classList.remove('flash-focus'), 1200);
+    }
+  }
+});
+
+// Cross-reference & Citation Hover Tooltip
+let tooltipTimer = null;
+el.readerContent.addEventListener('mouseover', (e) => {
+  const refEl = e.target.closest('.tex-ref, .tex-cite');
+  if (!refEl) return;
+  clearTimeout(tooltipTimer);
+
+  let title = '';
+  let bodyHtml = '';
+  if (refEl.classList.contains('tex-ref')) {
+    const entry = state.parsedDoc?.labelMap?.get(refEl.dataset.refKey);
+    if (!entry) return;
+    title = `${entry.title || entry.display} (L${entry.line})`;
+    bodyHtml = entry.preview || '';
+  } else {
+    const entry = state.parsedDoc?.bibMap?.get(refEl.dataset.citeKey);
+    if (!entry) return;
+    title = `[${entry.label}] ${entry.key}`;
+    bodyHtml = entry.html || escapeHtml(entry.text || '');
+  }
+
+  el.refTooltip.innerHTML = `<div class="tooltip-title">${escapeHtml(title)}</div><div class="tooltip-body">${bodyHtml}</div>`;
+  const r = refEl.getBoundingClientRect();
+  el.refTooltip.style.left = `${Math.max(12, Math.min(window.innerWidth - 380, r.left))}px`;
+  el.refTooltip.style.top = `${Math.min(window.innerHeight - 160, r.bottom + 8)}px`;
+  el.refTooltip.hidden = false;
+});
+
+el.readerContent.addEventListener('mouseout', (e) => {
+  if (e.target.closest('.tex-ref, .tex-cite')) {
+    tooltipTimer = setTimeout(() => {
+      el.refTooltip.hidden = true;
+    }, 180);
+  }
+});
+
+liveResize(el.splitHandle,rect=>{
+  const right=el.rightPane.getBoundingClientRect().right-rect.width/2
+  const size=x=>Math.max(300,Math.min(640,Math.round(right-x)))
+  return x=>{el.rightPane.style.width=size(x)+'px'}
+})
+
+// Top Bar Controls
+el.navToggleBtn.addEventListener('click', () => {
+  el.navSidebar.classList.toggle('collapsed');
+  if (state.viewMode !== 'render') {
+    sourceEditor._scheduleGutterRender(80);
+  }
+});
+
+document.getElementById('nav-tabs').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-nav-tab]');
+  if (!btn) return;
+  state.navTab = btn.dataset.navTab;
+  document.querySelectorAll('#nav-tabs .seg-btn').forEach((b) =>
+    b.classList.toggle('active', b.dataset.navTab === state.navTab)
+  );
+  renderNavContent();
+});
+
+el.undoBtn.addEventListener('click', () => performUndo());
+el.redoBtn.addEventListener('click', () => performRedo());
+
+el.findBtn.addEventListener('click', () => {
+  if (!state.currentFile) {
+    showToast('请先打开一个 .tex 文件');
+    return;
+  }
+  findBar.open({ autoReadClipboard: true, showReplace: false });
+});
+
+el.compileBtn.addEventListener('click', () => {
+  if (!state.currentFile || !state.fileData) {
+    showToast('请先打开一个 .tex 文件');
+    return;
+  }
+  if (sourceEditor.isDirty()) {
+    showToast('提示：源码有未保存修改，编译将针对已保存的磁盘文件');
+  }
+  compileModal.open({
+    currentFile: state.currentFile,
+    recommendedRecipe: state.fileData.recommendedRecipe,
+    pdfRelPath: state.fileData.pdfRelPath,
+  });
+});
+
+el.snapshotsBtn.addEventListener('click', () => {
+  if (!state.currentFile) {
+    showToast('请先打开一个 .tex 文件');
+    return;
+  }
+  if(clean())versions(state.currentFile,run,showToast);
+});
+
+// Global Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z shortcut
+window.addEventListener('keydown', (e) => {
+  if(document.querySelector('dialog[open]'))return;
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+  const key = e.key.toLowerCase();
+  if (key !== 'z' && key !== 'y') return;
+
+  const active = document.activeElement;
+  const inTextInput =
+    active &&
+    (active.tagName === 'INPUT' ||
+      active.tagName === 'TEXTAREA' ||
+      active.isContentEditable);
+
+  if (inTextInput) {
+    // Allow native character-level undo while typing inside any input/textarea,
+    // EXCEPT when inside the source editor with zero unsaved edits (so Ctrl+Z right after Ctrl+S undoes the save!).
+    const isCleanSourceTa =
+      active.classList?.contains('source-textarea') && !sourceEditor.isDirty();
+    if (!isCleanSourceTa) return;
+  }
+
+  if (key === 'z' && !e.shiftKey) {
+    if (!el.undoBtn.disabled) {
+      e.preventDefault();
+      performUndo();
+    }
+  } else if (key === 'y' || (key === 'z' && e.shiftKey)) {
+    if (!el.redoBtn.disabled) {
+      e.preventDefault();
+      performRedo();
+    }
+  }
+});
+
+el.viewModeGroup.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-mode]');
+  if (!btn) return;
+  setViewMode(btn.dataset.mode);
+});
+
+el.aiGuideBtn.onclick=()=>{ensureAnnPaneVisible();annotationsPanel.guide()};
+el.toggleAnnBtn.addEventListener('click', () => {
+  applyAnnPaneVisibility(!state.annPaneHidden);
+});
+
+window.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+    const k = e.key.toLowerCase();
+    if (k === 'f' || k === 'h') {
+      if (!state.currentFile) return;
+      e.preventDefault();
+      findBar.open({ autoReadClipboard: true, showReplace: k === 'h' });
+      return;
+    }
+  }
+  if (e.key === 'F3' && findBar.isOpen) {
+    e.preventDefault();
+    if (e.shiftKey) findBar.prev();
+    else findBar.next();
+    return;
+  }
+  if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'a') {
+    e.preventDefault();
+    applyAnnPaneVisibility(!state.annPaneHidden);
+  }
+});
+
+window.canLeave = () => !sourceEditor.isDirty();
+el.themeBtn.addEventListener('click', () => {
+  const order = ['paper', 'light', 'dark'];
+  const next = order[(order.indexOf(state.theme) + 1) % order.length];
+  applyTheme(next);
+});
+
+document.getElementById('file-location').onclick=async()=>{
+  try{await api.work({action:'fileLocation',file:state.currentFile})}catch(e){alert(e.message)}
+}
+el.wsChangeBtn.onclick = () => chrome.webview.postMessage('folder');
+
+window.saveLayout = () => JSON.stringify({
+  font: document.getElementById('paper-font').value, mode: state.viewMode, theme: state.theme, hidden: state.annPaneHidden,
+  readerShare:divider.get(),width: el.rightPane.style.width, collapsed: el.navSidebar.classList.contains('collapsed'),
+  tab: state.navTab, file: state.currentFile, y: el.readerScroll.scrollTop,
+  sourceY: document.querySelector('.source-textarea')?.scrollTop || 0
+});
+
+// Re-render automatically if KaTeX finishes loading asynchronously from CDN
+window.addEventListener('katex-ready', () => {
+  if (state.fileData) {
+    renderDocument();
+  }
+});
+
+// Boot
+async function boot() {
+  applyTheme(state.theme);
+  applyAnnPaneVisibility(state.annPaneHidden);
+  setViewMode('render');
+
+  // Wait briefly for local/CDN KaTeX to initialize
+  for (let i = 0; i < 25 && !window.katex; i++) {
+    await new Promise((r) => setTimeout(r, 80));
+  }
+
+  try {
+    const cfg = await api.getConfig();
+    state.workspaceRoot = cfg.workspaceRoot;
+    state.appDir = cfg.appDir || '';
+    compileModal.setRecipes(cfg.recipes || [], cfg.prefs?.compileRecipe || 'auto');
+    el.wsPathLabel.textContent = cfg.project.name;
+    el.wsPathLabel.title = cfg.workspaceRoot;
+
+    const treeRes = await api.getTree();
+    state.tree = treeRes.tree || [];
+    renderNavContent();
+
+
+    const initialTarget = cfg.defaultFile;
+    if (initialTarget) {
+      await openFile(initialTarget);
+      const layout = window.savedLayout || {};
+      applyTheme(layout.theme || 'paper');
+      const font = document.getElementById('paper-font');
+      font.value = layout.font || '16';
+      font.oninput();
+      applyAnnPaneVisibility(!!layout.hidden);
+      divider.set(layout.readerShare||50)
+      if (layout.width) el.rightPane.style.width = layout.width;
+      el.navSidebar.classList.toggle('collapsed', !!layout.collapsed);
+      if(layout.tab==='outline') document.querySelector('[data-nav-tab="outline"]').click();
+      setViewMode(layout.mode || 'render');
+      await document.fonts.ready;
+      if(!navigationEpoch && layout.file === state.currentFile) {
+        el.readerScroll.scrollTop = layout.y;
+        const source = document.querySelector('.source-textarea');
+        if(source) source.scrollTop = layout.sourceY;
+      }
+      window.projectReady = !!state.fileData;
+    }
+  } catch (err) {
+    showToast(`初始化失败：${err.message}`, 'error');
+  }
+}
+
+const settings = document.getElementById('settings');
+const preferences=document.getElementById('preferences');
+document.getElementById('compact-settings').onclick=()=>preferences.click();
+document.addEventListener('keydown',event=>{
+  if(event.ctrlKey && event.key===',' && !event.altKey && !event.shiftKey){
+    event.preventDefault();
+    if(!settings.open)preferences.click();
+  }
+});
+preferences.onclick=()=>{
+  document.getElementById('theme-select').value=state.theme;
+  document.getElementById('project-location').textContent=state.workspaceRoot;
+  settings.showModal();
+};
+document.getElementById('theme-select').onchange=e=>applyTheme(e.target.value);
+const paperFont=document.getElementById('paper-font');
+paperFont.oninput=()=>{
+  document.getElementById('font-value').textContent=paperFont.value+' px';
+  document.getElementById('reader-content').style.fontSize=paperFont.value+'px';
+};
+boot();

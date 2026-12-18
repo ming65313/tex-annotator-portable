@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="paper">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TeX Annotator — 文档阅读与审阅工作台</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="/desktop.css">
+  <script src="/vendor/katex/katex.min.js"></script>
+<link rel="stylesheet" href="/review.css"></head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btn-toggle-nav" class="icon-btn top-icon" title="展开/收起左侧文件与大纲栏">☰</button>
+        <button class="icon-btn top-icon" id="compact-settings" title="项目设置 (Ctrl+,)" aria-label="项目设置">⚙</button>
+        <div class="brand">
+          <span class="brand-mark">T<sub>E</sub>X</span>
+          <span class="brand-name">Annotator</span>
+        </div>
+        <div class="divider-v"></div>
+        <div class="file-crumb">
+          <span id="current-file-title" class="current-file-title">未打开文件</span>
+          <span id="project-info-badge" class="project-badge"></span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="undo-group">
+          <button id="btn-undo" class="btn btn-sm btn-ghost" disabled title="撤回 (Ctrl+Z)">↶ 撤回</button>
+          <button id="btn-redo" class="btn btn-sm btn-ghost" disabled title="重做 (Ctrl+Y)">↷</button>
+        </div>
+        <button id="btn-find" class="btn btn-sm btn-ghost" title="查找与替换，打开时自动读取剪贴板 (Ctrl+F / Ctrl+H)">🔍 查找</button>
+        <button id="btn-compile" class="btn btn-sm btn-ghost" title="编译当前 LaTeX 文件或清除辅助文件">▶ 编译</button>
+        <button id="btn-snapshots" class="btn btn-sm btn-ghost" title="保存、比较或恢复项目版本">
+          版本历史<span id="snap-count-badge" class="snap-count-badge" hidden>0</span>
+        </button>
+        <div class="seg-group" id="view-mode-group" title="切换左侧视图模式">
+          <button class="seg-btn active" data-mode="render" title="渲染阅读视图">阅读</button>
+          <button class="seg-btn" data-mode="source" title="纯源码编辑视图">编辑</button>
+          <button class="seg-btn" data-mode="split" title="双栏联动（渲染预览 + 源码编辑）">双栏</button>
+        </div>
+        <button hidden id="btn-theme" class="btn btn-sm btn-ghost" title="切换阅读主题">主题: 纸张</button>
+        <button id="btn-ai-guide" class="btn btn-sm btn-primary" title="新建审读轮次或追加建议，复制 AI 指令">AI 审读</button>
+        <button id="btn-toggle-ann" class="btn btn-sm btn-ghost" title="隐藏或显示右侧审阅栏 (Alt+A)">隐藏审阅</button>
+      </div>
+    </header>
+
+    <!-- Main 3-column Workbench -->
+    <div class="workbench">
+      <!-- Left Collapsible Nav: Files + Outline -->
+      <aside id="nav-sidebar" class="nav-sidebar">
+        <div class="nav-ws-bar">
+          <span id="ws-path-label" class="ws-path" title=""></span>
+          <button id="btn-change-ws" class="btn btn-xs btn-ghost" title="在资源管理器中打开当前项目文件夹">项目位置</button>
+        </div>
+        <div class="nav-tabs-bar">
+          <div class="seg-group full-width" id="nav-tabs">
+            <button class="seg-btn active" data-nav-tab="files">项目文件</button>
+            <button class="seg-btn" data-nav-tab="outline">文章大纲</button>
+          </div>
+        </div>
+        <div id="nav-content" class="nav-content"></div>
+        <button id="preferences" class="btn btn-ghost" title="打开项目设置 (Ctrl+,)"><span aria-hidden="true">⚙</span>项目设置<kbd>Ctrl+,</kbd></button>
+      </aside>
+
+      <!-- Center-Left: TeX Reader & Source Editor -->
+      <main id="left-pane" class="left-pane" data-mode="render">
+        <div id="reader-scroll" class="reader-scroll">
+          <article id="reader-content" class="reader-paper">
+            <div class="welcome-state">
+              <h2>欢迎使用 TeX Annotator</h2>
+              <p>请从左侧文件树选择一个 <code>.tex</code> 文件开始阅读与审阅。</p>
+            </div>
+          </article>
+        </div>
+        <div id="pane-divider" role="separator" tabindex="0" aria-label="调整阅读区与源码区宽度" aria-orientation="vertical" aria-valuenow="50" title="拖动调整双栏宽度，双击恢复等宽"></div>
+        <div id="source-host" class="source-host"></div>
+      </main>
+
+      <!-- Resizable Handle -->
+      <div id="split-handle" class="split-handle" title="拖动调整审阅栏宽度"></div>
+
+      <!-- Right: Annotations Panel -->
+      <aside id="right-pane" class="right-pane"></aside>
+    </div>
+  </div>
+
+  <!-- Floating Popovers & Overlays -->
+  <div id="selection-popover" class="selection-popover" hidden></div>
+  <div id="ref-tooltip" class="ref-tooltip" hidden></div>
+  <dialog id="settings"><form method="dialog">
+    <h2>项目设置</h2>
+    <label>阅读主题<select id="theme-select"><option value="paper">纸张</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
+    <label>正文字号<input type="range" min="14" max="26" id="paper-font"><output id="font-value"></output></label>
+    <h3>项目位置</h3><p id="project-location"></p>
+    <p>点击侧栏的“项目位置”可打开此目录。</p>
+    <button type="button" id="file-location" class="btn btn-ghost">打开当前文件位置</button>
+    <button class="btn btn-primary">完成</button>
+  </form></dialog>
+  <div id="modal-root"></div>
+  <div id="toast-host" class="toast-host"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

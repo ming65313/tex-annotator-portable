@@ -1,0 +1,56 @@
+html:not([data-theme=dark]){--accent:#15695c;--accent-text:#13584e;--accent-soft:#dcefe9;--bg-chrome:#f8faf9;--border:#d9e2df;--bg-hover:#e3eeea;--bg-subtle:#edf2f0}
+.topbar{height:auto;min-height:56px;padding:9px 14px;flex-wrap:wrap;box-shadow:0 1px 5px #18353209}
+.topbar-left{min-width:248px}
+.topbar-right{flex-wrap:wrap;gap:5px}
+.topbar .btn,.seg-group,.seg-btn{border-radius:7px}
+.brand{cursor:default}.brand-mark{color:var(--accent)}
+.nav-sidebar{background:var(--bg-chrome);width:235px}
+.nav-ws-bar{padding:14px 12px}
+#ws-path-label{font:600 14px "Segoe UI","Microsoft YaHei UI";color:var(--text-main);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#btn-change-ws{flex:none}
+#btn-shutdown{border:1px solid var(--border);color:var(--accent)}
+#nav-content{padding:9px}
+.right-pane{background:var(--bg-chrome)}
+@media(max-width:1360px){.topbar-left{width:100%;flex-basis:100%}.topbar-right{width:100%}.topbar{gap:6px}.nav-sidebar{width:198px}}
+#settings{color:var(--text-main);background:var(--bg-card);border:1px solid var(--border);border-radius:14px;width:420px;padding:24px;box-shadow:var(--shadow-md)}
+#settings::backdrop{background:#0e28274a}
+#settings h2{margin:0 0 18px;font-size:19px}
+#settings label{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:12px 0;border-bottom:1px solid var(--border)}
+#settings select{background:var(--bg-subtle);color:inherit;padding:6px 12px;border:none;border-radius:6px}
+#settings input{flex:1;accent-color:var(--accent)}
+#settings p{overflow-wrap:anywhere;color:var(--text-muted);font-size:13px;line-height:1.65;user-select:text}
+#settings button{float:right}
+::highlight(tex-position){background-color:#ffbf38;color:#152524;text-decoration:underline 2px}
+.source-textarea::selection{background:#ffcf69;color:#152524}
+
+#preferences{flex:none;display:flex;gap:9px;align-items:center;padding:13px 16px;border-radius:0;border-top:1px solid var(--border);color:var(--text-main);font-size:13px}
+#preferences span{font:18px/1 "Segoe UI Symbol"}
+#preferences kbd{margin-left:auto;font:12px "Segoe UI";color:var(--text-muted)}
+#compact-settings{display:none}
+.app-shell:has(#nav-sidebar.collapsed) #compact-settings{display:inline-flex}
+
+#pane-divider{display:none}
+.left-pane[data-mode="split"]{display:grid;grid-template-columns:clamp(min(165px,32%),calc(var(--reader-share,50%) - 4px),max(66%,100% - 178px)) 8px minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
+.left-pane[data-mode="split"] :is(.source-host,.reader-scroll){width:auto;min-width:0;min-height:0}
+.left-pane[data-mode="split"] .reader-scroll{padding:14px 10px 80px}
+.left-pane[data-mode="split"] .reader-paper{padding:26px clamp(10px,5%,38px) 48px;overflow-wrap:anywhere}
+.left-pane[data-mode="split"] .source-toolbar{overflow-x:auto;flex-shrink:0;white-space:nowrap}
+.left-pane[data-mode="split"] #pane-divider{display:flex;align-items:center;justify-content:center;cursor:col-resize;touch-action:none;background:var(--bg-subtle);user-select:none}
+#pane-divider::before{content:"";height:44px;width:3px;border-radius:4px;background:var(--text-faint)}
+#pane-divider:hover::before,#pane-divider:focus-visible::before,#pane-divider:active::before{height:100%;background:var(--accent)}
+.reader-scroll{position:relative;overflow-anchor:none}
+.jump-pulse{position:absolute;z-index:5;pointer-events:none;background:#ffc23680;box-shadow:inset 0 -2px #e19516;border-radius:3px;animation:jump-glow 1.5s ease-out forwards}
+@keyframes jump-glow{0%,35%{opacity:1}55%{opacity:.35}68%{opacity:.9}100%{opacity:0}}
+.outline-item[aria-current="true"]{background:var(--accent-soft);color:var(--accent-text)}
+.review-line .locate{margin-left:auto;color:var(--accent);background:var(--accent-soft);font-weight:600}
+.suggestion{cursor:pointer}
+.suggestion pre{cursor:text}
+#file-location{float:none}
+
+.split-handle{touch-action:none}
+@property --reader-share{syntax:"<percentage>";inherits:false;initial-value:50%}
+
+.resize-clip{overflow-x:clip;min-width:0}
+.reader-scroll.resize-clip{overflow-x:hidden}
+.resize-preview{transform-origin:left top;will-change:transform;min-width:0}
+.reader-paper.resize-preview{margin-inline:0}
