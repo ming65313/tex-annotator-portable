@@ -96,7 +96,7 @@ def command(req):
                 main = src.name
             else:
                 main = "main.tex"
-                (root/main).write_text("\\documentclass{article}\n\\usepackage{amsmath,amssymb,amsthm}\n\n\\begin{document}\n\n\\section{Introduction}\n\n\\end{document}\n",encoding="utf8")
+                (root/main).write_text(req.get("template") or "\\documentclass{article}\n\\usepackage{amsmath,amssymb,amsthm}\n\n\\begin{document}\n\n\\section{Introduction}\n\n\\end{document}\n",encoding="utf8")
             meta = dict(directory=root.name,id=pid,name=name,main=main,time=time.time(),imported=bool(req.get("source")))
             with History(folder,root,meta).lock():pass
             save(folder,meta)

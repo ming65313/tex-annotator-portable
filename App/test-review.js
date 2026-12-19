@@ -42,6 +42,17 @@
    const {revealReader,jumpToSpan}=await import('./js/position.js')
    const {parseLatexDocument}=await import('./js/tex-parser.js')
    const parsed=parseLatexDocument(ta.value,{})
+   const originalText=ta.value,firstCard=$('.suggestion.current'),paper=$('#reader-content')
+   const stable=paper.lastElementChild
+   for(const text of [originalText.replace('Non-ASCII','Inserted paragraph.\n\nNon-ASCII'),originalText]){
+     ta.value=text
+     ta.dispatchEvent(new Event('input'))
+     await until(()=>paper.textContent.includes('Inserted paragraph.')===(text!==originalText))
+     const full=document.createElement('article')
+     full.innerHTML=parseLatexDocument(text,{}).html
+     if(paper.innerHTML!==full.innerHTML||stable!==paper.lastElementChild||firstCard!==$('.suggestion.current'))throw Error('incremental rendering')
+   }
+   checks.push('incremental')
    const pos=ta.value.indexOf('\\sum_')
    const equation=reader.querySelector('.tex-math-block .tex-math-display')
    const checkEquation=async how=>{

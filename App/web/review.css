@@ -71,3 +71,29 @@
 .review-result{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:14px;color:var(--text-muted)}
 .result-status{font-size:12px;color:var(--text-muted)}
 .result-status.accepted{color:#298750}
+
+.review-pane .review-head{padding:6px 10px 0}
+.review-head .review-line{flex-wrap:nowrap;min-height:32px;gap:6px}
+.review-head .review-line strong{font-size:14px}
+.review-head .review-line select{margin:0;width:0;flex:1;min-width:0;max-width:100%;padding:3px 4px;font-size:12px;border:0;background:var(--bg-subtle)}
+.review-head .review-line span{font:12px/1.2 Consolas,monospace;white-space:nowrap}
+.review-head .review-line button{background:transparent;padding:4px}
+.review-head .review-tabs{margin-top:3px;gap:2px}
+.review-head .review-tabs button{background:transparent;border-radius:0;border-bottom:2px solid transparent}
+.review-head .review-tabs .chosen{color:var(--accent);border-color:var(--accent)}
+.review-head .bulk:not(:empty){margin:5px 0}
+.review-pane .suggestions{padding:8px;scrollbar-gutter:stable}
+.review-pane .suggestion{border-radius:6px;box-shadow:none}
+
+.suggestion-origin{display:block;font-size:11.5px;line-height:1.5;color:var(--text-muted);overflow-wrap:anywhere;margin:3px 0}
+.versions aside button.history-pdf{color:var(--accent);overflow-wrap:anywhere}
+
+.review-pane .batch-note{flex-basis:100%;font-size:12px;color:var(--text-muted);padding:3px 0}
+.review-empty .review-result{justify-content:center}
+.review-pane[aria-busy=true] :is(button,input){pointer-events:none;opacity:.65}
+
+.review-line .round-number{margin-left:auto;color:var(--text-muted);font-size:12px;white-space:nowrap}
+.review-result .reopen:disabled{cursor:not-allowed;opacity:.55}
+.review-result small{font-size:12px;line-height:1.6}
+
+.review-head .review-line .review-order{max-width:110px;min-width:82px;cursor:pointer}

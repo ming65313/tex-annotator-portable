@@ -1,4 +1,4 @@
-import {sourceHit} from './position.js';
+import {sourceHit,flashSourceText} from './position.js';
 /**
  * Lightweight TeX Source Editor with Soft-Wrap (default ON),
  * Wrapped-Line-Accurate Line Numbers (via Mirror + ResizeObserver),
@@ -26,7 +26,6 @@ export class TexSourceEditor {
     this.onDoubleClickLine = onDoubleClickLine;
     this.originalContent = '';
     this.annotatedLines = new Set();
-    this.wrapEnabled = true;
     this.lineTops = [0];
     this._gutterRaf = null;
     this._gutterTimer = null;
@@ -36,16 +35,6 @@ export class TexSourceEditor {
 
   _renderShell() {
     this.container.innerHTML = `
-      <div class="source-toolbar">
-        <div class="source-status">
-          <span class="source-dirty-dot" hidden>● 未保存</span>
-          <span class="source-cursor-pos">行 1, 列 1</span>
-        </div>
-        <div class="source-actions">
-          <button class="btn btn-sm btn-ghost active" data-act="toggle-wrap" title="开启/关闭超长行自动换行">自动换行</button>
-          <button class="btn btn-sm btn-primary" data-act="save" title="保存修改 (Ctrl+S)">保存 (Ctrl+S)</button>
-        </div>
-      </div>
       <div class="source-body">
         <div class="source-gutter" aria-hidden="true"></div>
         <div class="source-editor-wrap">
@@ -55,15 +44,18 @@ export class TexSourceEditor {
       </div>
     `;
 
-    this.dirtyDot = this.container.querySelector('.source-dirty-dot');
-    this.cursorPosEl = this.container.querySelector('.source-cursor-pos');
+    this.dirtyDot = document.querySelector('.source-dirty-dot');
+    this.cursorPosEl = document.querySelector('.source-cursor-pos');
     this.gutter = this.container.querySelector('.source-gutter');
     this.mirror = this.container.querySelector('.source-mirror');
     this.textarea = this.container.querySelector('.source-textarea');
-    this.wrapBtn = this.container.querySelector('[data-act="toggle-wrap"]');
-    this.saveBtn = this.container.querySelector('[data-act="save"]');
+    this.saveBtn = document.querySelector('[data-act="save"]');
 
-    this.textarea.addEventListener('scroll', () => {
+    const ta = this.textarea;
+    ta.addEventListener('input', () => this._clearJump());
+    ta.addEventListener('scroll', () => {
+      if (this._flashLabel && ta.scrollTop !== this._flashTop) this._clearLineFlash();
+      if (ta._pulseTop != null && (ta.scrollTop !== ta._pulseTop || ta.scrollLeft !== ta._pulseLeft)) this._clearTextFlash();
       this.gutter.scrollTop = this.textarea.scrollTop;
     });
 
@@ -89,10 +81,6 @@ export class TexSourceEditor {
     });
 
     this.textarea.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        if (this.onSave) this.onSave(this.textarea.value);
-      }
       // Tab inserts 2 spaces
       if (e.key === 'Tab') {
         e.preventDefault();
@@ -101,13 +89,8 @@ export class TexSourceEditor {
         const val = this.textarea.value;
         this.textarea.value = val.slice(0, start) + '  ' + val.slice(end);
         this.textarea.selectionStart = this.textarea.selectionEnd = start + 2;
-        this._updateDirty();
-        this._scheduleGutterRender();
+        this.textarea.dispatchEvent(new Event('input', {bubbles:true}));
       }
-    });
-
-    this.wrapBtn.addEventListener('click', () => {
-      this.setWrap(!this.wrapEnabled);
     });
 
     this.saveBtn.addEventListener('click', () => {
@@ -117,9 +100,9 @@ export class TexSourceEditor {
     // Debounced ResizeObserver avoids rebuilding gutter 60 times/sec while dragging panes
     if (typeof ResizeObserver !== 'undefined') {
       this._resizeObserver = new ResizeObserver(() => {
-        if (!this.wrapEnabled) return;
         const w = this.textarea.clientWidth;
-        if (w > 40 && Math.abs(w - this._lastMeasuredWidth) >= 2) {
+        if (w > 40 && w !== this._lastMeasuredWidth) {
+          this._clearJump();
           this._scheduleGutterRender(140);
         }
       });
@@ -127,20 +110,15 @@ export class TexSourceEditor {
     }
   }
 
-  setWrap(enabled) {
-    this.wrapEnabled = Boolean(enabled);
-    this.textarea.setAttribute('wrap', this.wrapEnabled ? 'soft' : 'off');
-    this.textarea.classList.toggle('is-wrapped', this.wrapEnabled);
-    this.wrapBtn.classList.toggle('active', this.wrapEnabled);
-    this._scheduleGutterRender();
-  }
-
   setContent(text, annotations = []) {
+    this._clearJump();
     const norm = normalizeEol(text);
     this.textarea.value = norm;
+    this.cursorPosEl.textContent = '行 1, 列 1';
     // Read back from textarea.value so originalContent matches any browser-normalized line endings 1-to-1
     this.originalContent = this.textarea.value;
     this.setAnnotations(annotations);
+    this._scheduleGutterRender();
     this._updateDirty();
   }
 
@@ -149,7 +127,7 @@ export class TexSourceEditor {
   }
 
   isDirty() {
-    return normalizeEol(this.textarea.value) !== normalizeEol(this.originalContent);
+    return this.textarea.value !== this.originalContent;
   }
 
   markSaved(newContent) {
@@ -158,19 +136,27 @@ export class TexSourceEditor {
   }
 
   setAnnotations(annotations = []) {
-    this.annotatedLines = new Set();
+    const next = new Set();
     for (const a of annotations) {
       if (a.anchorStatus === 'orphaned') continue;
       const sl = Number(a.anchor?.startLine);
-      if (sl > 0) this.annotatedLines.add(sl);
+      if (sl > 0) next.add(sl);
     }
+    if (next.size === this.annotatedLines.size && [...next].every(n => this.annotatedLines.has(n))) return;
+    this.annotatedLines = next;
     this._scheduleGutterRender();
   }
 
   _updateDirty() {
     const dirty = this.isDirty();
     this.dirtyDot.hidden = !dirty;
-    this.saveBtn.disabled = !dirty;
+    this.saveBtn.disabled = !dirty || !!this.saving;
+    const status=this.saving?'saving':dirty?'dirty':'saved';
+    if(this.saveBtn.dataset.status!==status){
+      this.saveBtn.dataset.status=status;
+      this.saveBtn.querySelector('span').textContent=this.saving?'保存中':dirty?'保存':'已保存';
+      this.saveBtn.title=this.saving?'正在保存':dirty?'保存当前文件 (Ctrl+S)':'所有修改已保存 (Ctrl+S)';
+    }
   }
 
   _scheduleGutterRender(delayMs = 0) {
@@ -207,20 +193,31 @@ export class TexSourceEditor {
     const tops = new Array(lines.length);
 
     const taWidth = this.textarea.clientWidth;
-    if (this.wrapEnabled && taWidth > 40) {
-      this._lastMeasuredWidth = taWidth;
-      // Measure exact wrapped height of each logical line in one single layout pass
-      this.mirror.style.width = `${taWidth}px`;
-      // Identical source lines wrap identically at this width.
-      const measured = new Map();
-      for (const line of lines) if (line) measured.set(line, lineHeight);
-      this.mirror.innerHTML = Array.from(measured.keys(), line =>
-        '<div class="mirror-line">' + escapeHtml(line) + '</div>').join('');
-      let child = this.mirror.firstElementChild;
-      for (const line of measured.keys()) {
-        measured.set(line, Math.max(lineHeight, child.offsetHeight));
-        child = child.nextElementSibling;
+    if (taWidth > 40) {
+      // Keep only this document's line heights. Width changes invalidate wrapping.
+      const cache = this._lastMeasuredWidth === taWidth && this._lineHeight === lineHeight
+        ? this._measured : null;
+      const measured = new Map(), missing = [];
+      for (const line of lines) {
+        if (!line || measured.has(line)) continue;
+        const height = cache?.get(line);
+        measured.set(line, height);
+        if (height === undefined) missing.push(line);
       }
+      if (missing.length) {
+        this.mirror.style.width = taWidth + 'px';
+        this.mirror.innerHTML = missing.map(line =>
+          '<div class="mirror-line">' + escapeHtml(line) + '</div>').join('');
+        let child = this.mirror.firstElementChild;
+        for (const line of missing) {
+          measured.set(line, Math.max(lineHeight, child.offsetHeight));
+          child = child.nextElementSibling;
+        }
+        this.mirror.replaceChildren();
+      }
+      this._lastMeasuredWidth = taWidth;
+      this._lineHeight = lineHeight;
+      this._measured = measured;
       let acc = 0;
       for (let i = 0; i < lines.length; i++) {
         const h = measured.get(lines[i]) ?? lineHeight;
@@ -228,9 +225,8 @@ export class TexSourceEditor {
         tops[i] = acc;
         acc += h;
       }
-      // Clear mirror DOM after measurement to keep DOM light
-      this.mirror.innerHTML = '';
     } else {
+      this._measured = null;
       this._lastMeasuredWidth = taWidth;
       let acc = 0;
       for (let i = 0; i < lines.length; i++) {
@@ -256,7 +252,7 @@ export class TexSourceEditor {
         continue;
       }
       parts.push(
-        `<div class="gutter-line${hasAnn ? ' has-ann' : ''}" data-line="${lineNo}" style="height:${heights[i]}px">${lineNo}</div>`
+        `<div class="gutter-line${hasAnn ? ' has-ann' : ''}" data-line="${lineNo}" style="height:${heights[i]}px"><span>${lineNo}</span></div>`
       );
     }
     this._lineHeights = heights;
@@ -274,9 +270,8 @@ export class TexSourceEditor {
     for (let i = 0; i < target - 1; i++) {
       offset += lines[i].length + 1;
     }
-    const lineEnd = offset + (lines[target - 1]?.length || 0);
-    this.textarea.focus();
-    this.textarea.setSelectionRange(offset, lineEnd);
+    this.textarea.focus({preventScroll:true});
+    this.textarea.setSelectionRange(offset, offset);
 
     const lineHeight = parseFloat(getComputedStyle(this.textarea).lineHeight) || 21;
     const targetTop = this.lineTops[target - 1] ?? (target - 1) * lineHeight;
@@ -286,14 +281,40 @@ export class TexSourceEditor {
     this.gutter.scrollTop = scrollTarget;
     this.cursorPosEl.textContent = `行 ${target}, 列 1`;
 
-    // Flash target line number in gutter for instant visual confirmation
-    const gLine = this.gutter.querySelector(`.gutter-line[data-line="${target}"]`);
-    if (gLine) {
-      gLine.classList.remove('is-jump-flash');
-      void gLine.offsetWidth;
-      gLine.classList.add('is-jump-flash');
-      setTimeout(() => gLine.classList.remove('is-jump-flash'), 1200);
-    }
+    this.flashLine(target);
+    flashSourceText(this.textarea, offset, offset + lines[target - 1].length);
   }
 
+  _clearTextFlash() {
+    const ta = this.textarea;
+    if (ta._pulseTop == null) return;
+    ta.parentElement.querySelectorAll('.jump-pulse').forEach(mark => mark.remove());
+    ta._pulseTop = ta._pulseLeft = null;
+  }
+
+  _clearLineFlash() {
+    clearTimeout(this._flashTimer);
+    this._flashLabel?.classList.remove('is-jump-flash');
+    this._flashLabel = null;
+  }
+
+  _clearJump() {
+    this._clearLineFlash();
+    this._clearTextFlash();
+  }
+
+  flashLine(lineNo) {
+    this._clearJump();
+    if (this.gutter.childElementCount !== this.textarea.value.split('\n').length) {
+      cancelAnimationFrame(this._gutterRaf);
+      this._gutterRaf = null;
+      this._renderGutter();
+    }
+    const label = this.gutter.children[lineNo - 1]?.firstElementChild;
+    if (!label) return;
+    this._flashLabel = label;
+    this._flashTop = this.textarea.scrollTop;
+    label.classList.add('is-jump-flash');
+    this._flashTimer = setTimeout(() => this._clearLineFlash(), 1200);
+  }
 }

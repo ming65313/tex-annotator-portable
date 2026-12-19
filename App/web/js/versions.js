@@ -79,7 +79,8 @@ export async function versions(file,run,toast){
     }catch(e){view.textContent=e.message}
   }
   async function list(){
-    const {versions,auto}=await work('history')
+    const {versions,auto,pdfs=[],warning}=await work('history')
+    if(warning)toast(warning,'error')
     $('aside').replaceChildren()
     const current={id:'now',name:'当前项目'}
     for(const sel of [left,right]){
@@ -101,7 +102,21 @@ export async function versions(file,run,toast){
       btn.onclick=()=>{left.value=v.id;if(left.value===right.value)right.value=v.id==='now'?versions[0].id:'now';compare()}
       parent.append(btn)
     }
-    for(const v of [current,...versions])entry(v,$('aside'))
+    entry(current,$('aside'))
+    for(const v of [...versions,...pdfs].sort((a,b)=>b.time-a.time)){
+      if(!v.pdf){entry(v,$('aside'));continue}
+      const b=document.createElement('button')
+      b.className='history-pdf'
+      b.textContent='打开 PDF ↗ · '+v.entry
+      const detail=document.createElement('small')
+      detail.textContent=new Date(v.time*1000).toLocaleString('zh-CN')+' · '+v.notes+' 条批注'
+      b.append(detail)
+      b.onclick=async()=>{
+        try{await work('openPdfVersion',{pdf:v.pdf});d.close()}
+        catch(err){toast(err.message,'error')}
+      }
+      $('aside').append(b)
+    }
     const group=name=>{
       const det=document.createElement('details'),s=document.createElement('summary')
       s.textContent=name;det.append(s);$('aside').append(det);return det

@@ -1,3 +1,4 @@
+document.documentElement.dataset.theme=window.desktopTheme||'paper'
 const $=s=>document.querySelector(s),send=v=>chrome.webview.postMessage(v)
 let projects=[],filter='all',editing,kind,busy=false
 const dialog=$('dialog')
@@ -38,11 +39,13 @@ function show(type,name='',id='',file=''){
   $('#limited').hidden=type!=='import'
   $('#single').checked=false
   kind=type
+  $('#templates').hidden=type!=='blank'
+  $('#builder').hidden=true
   editing=id
   $('dialog h2').textContent=({rename:'重命名项目',import:'导入项目',blank:'新建项目'})[type]
   $('dialog p').textContent=file
   $('#title').value=name
-  $('article').textContent=type==='import'?'默认复制主文件所在目录及子目录中的 TeX 文件、参考文献、图片、PDF、旧版批注等。请确认这是项目专用目录。修改保存在项目目录中，原文件保持不变。':type==='blank'?'在软件内部创建独立项目和 main.tex。':'只更改项目库中的名称。'
+  $('article').textContent=type==='import'?'默认复制主文件所在目录及子目录中的 TeX 文件、参考文献、图片、PDF、旧版批注等。请确认这是项目专用目录。修改保存在项目目录中，原文件保持不变。':type==='blank'?'模板用于生成 main.tex。自定义模板可直接编辑或读取单个 UTF-8 的 .tex 文件，保存后可重复使用。':'只更改项目库中的名称。'
   $('.primary').textContent=type==='rename'?'保存':type==='import'?'导入并打开':'创建并打开'
   dialog.showModal()
   $('#title').select()
@@ -55,10 +58,12 @@ $('form').onsubmit=e=>{
   e.preventDefault()
   const name=$('#title').value.trim()
   if(!name||busy)return
+  const template=kind==='blank'?templateSource():''
+  if(kind==='blank'&&!template)return
   busy=true
   $('.primary').disabled=$('#cancel').disabled=true
   $('.primary').textContent='处理中…'
-  send({action:editing?'rename':'create',kind,name,id:editing,scope:$('#single').checked?'single':'folder'})
+  send({action:editing?'rename':'create',kind,name,template,id:editing,scope:$('#single').checked?'single':'folder'})
 }
 $('#libraryFolder').onclick=()=>send({action:'libraryFolder'})
 $('#create').onclick=()=>show('blank')

@@ -19,7 +19,13 @@
 </main>
 <dialog><form>
 <h2></h2><p></p><label>项目名称<input id="title" required maxlength="100" autocomplete="off"></label>
+<div id="templates" hidden>
+<div class="template-row"><label for="preset">项目模板</label><select id="preset"></select><button type="button" id="custom">自定义</button></div>
+<div id="builder" hidden>
+<div class="template-row"><input id="tplName" placeholder="模板名称" maxlength="48"><button type="button" id="fromFile">读取 .tex</button><input type="file" hidden id="tplFile" accept=".tex"></div>
+<textarea id="tplBody" spellcheck="false" aria-label="模板源码"></textarea>
+<div class="template-row"><button type="button" id="tplDelete">删除模板</button><button type="button" id="tplSave">保存模板</button></div></div></div>
 <label id="limited" hidden><input type="checkbox" style="width:auto" id="single"> 仅导入主文件及其批注</label><article></article>
 <div class="actions"><button type="button" id="cancel">取消</button><button class="primary" type="submit">创建项目</button></div>
 </form></dialog>
-<script src="home.js"></script></body></html>
+<script src="templates.js"></script><script src="home.js"></script></body></html>

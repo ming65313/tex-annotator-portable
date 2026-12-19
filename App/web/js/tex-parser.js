@@ -240,9 +240,9 @@ export function renderKatex(mathTex, displayMode, katexMacros) {
 function extractFrontMatter(tex) {
   const clean = stripCommentsPreserveLines(tex);
   const grab = (cmd) => {
-    const idx = clean.indexOf(`\\${cmd}{`);
-    if (idx === -1) return '';
-    const r = readBalanced(clean, idx + cmd.length + 1);
+    const match=new RegExp('\\\\'+cmd+'(?:\\[[^\\]]*\\])?\\s*\\{').exec(clean);
+    if(!match)return '';
+    const r=readBalanced(clean,match.index+match[0].length-1);
     return r ? r.content.trim() : '';
   };
 
@@ -337,6 +337,8 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
     if (endDoc > bodyStart) bodyEnd = endDoc;
   }
 
+  const slides = /\\documentclass(?:\s*\[[^\]]*\])?\s*\{beamer\}|\\begin\{frame\}|\\frame\s*(?:\[|\{)/.test(cleanTex);
+  let frameNo=0, titleSlide=false, chapter=0;
   // Counters
   const counters = {
     section: 0,
@@ -1121,9 +1123,60 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
     `;
   }
 
+  // Keep source offsets unchanged when showing the union of overlay steps.
+  function flattenSteps(text){
+    const blank=m=>m.replace(/[^\n]/g,' ');
+    return text.replace(/\\pause\b(?:\[\d+\])?|\\(?:only|uncover|visible|onslide|action)\*?<[^>\n]*>/g,blank)
+      .replace(/(\\(?:item|alert|textbf|emph))(<[^>\n]*>)/g,(_,cmd,spec)=>cmd+blank(spec));
+  }
+
+  function slideBlock(block,kind,raw,offset){
+    let body=flattenSteps(raw), at=skipWs(body,0);
+    const take=(open='{',close='}')=>{
+      const part=readBalanced(body,at,open,close);
+      if(!part)return '';
+      at=skipWs(body,part.end);
+      return part.content;
+    };
+    take('<','>');take('[',']');take('<','>');take('[',']');
+    let title='',subtitle='';
+    if(kind==='frame'||kind.endsWith('block'))title=take();
+    if(kind==='frame'&&title)subtitle=take();
+    if(kind==='column')take();
+    if(kind==='frame'){
+      for(const cmd of ['frametitle','framesubtitle']){
+        const m=new RegExp('\\\\'+cmd+'(?:<[^>]*>)?(?:\\[[^\\]]*\\])?\\s*\\{').exec(body);
+        if(!m)continue;
+        const group=readBalanced(body,m.index+m[0].length-1);
+        if(!group)continue;
+        if(cmd==='frametitle')title=group.content;else subtitle=group.content;
+        body=body.slice(0,m.index)+body.slice(m.index,group.end).replace(/[^\n]/g,' ')+body.slice(group.end);
+      }
+    }
+    const attrs=' data-block-id="'+block.id+'" data-line-start="'+block.startLine+'" data-line-end="'+block.endLine+'" data-env="'+kind+'"';
+    const inner=(start,end)=>parseBlocks(body.slice(start,end),offset+start,true);
+    if(kind==='frame'){
+      const num=++frameNo, cover=/\\(?:titlepage|maketitle)\b/.test(body);
+      const heading=title||(cover?frontMatter.title||'标题页':/\\tableofcontents\b/.test(body)?'目录':'');
+      const plain=heading.replace(/\\[a-zA-Z]+\{([^}]*)\}/g,'$1').trim();
+      outline.push({id:block.id,level:2,kind,line:block.startLine,title:'第 '+num+' 帧'+(plain?' · '+plain:'')});
+      if(cover)titleSlide=true;
+      body=body.replace(/\\(?:titlepage|maketitle)\b/g,m=>' '.repeat(m.length));
+      const toc=/\\tableofcontents\b/.test(body)?'<ol>'+Array.from(cleanTex.matchAll(/\\section(?:\[[^\]]*\])?\{([^}]*)\}/g),m=>'<li>'+renderInline(m[1])+'</li>').join('')+'</ol>':'';
+      return '<section class="tex-block deck-frame"'+attrs+'><small>FRAME '+num+'</small>'+
+        (cover&&headerHtml?headerHtml:'<h3>'+renderInline(heading)+'</h3>')+
+        (subtitle?'<div class="deck-sub">'+renderInline(subtitle)+'</div>':'')+toc+inner(at)+'</section>';
+    }
+    if(kind==='columns'){
+      const cols=[...body.matchAll(/\\column(?:\[[^\]]*\])?\{[^}]*\}/g)];
+      if(cols.length)return '<div class="deck-columns"'+attrs+'>'+cols.map((m,i)=>'<div>'+inner(m.index+m[0].length,cols[i+1]?.index)+'</div>').join('')+'</div>';
+    }
+    return '<div class="deck-'+kind+'"'+attrs+'>'+(title?'<strong>'+renderInline(title)+'</strong>':'')+inner(at)+'</div>';
+  }
+
   /** Recursive block parser for document body and nested environments. */
   function parseBlocks(slice, baseOffset, isNested = false) {
-    let html = '';
+    const chunks = [];
     let pos = 0;
     const n = slice.length;
 
@@ -1134,7 +1187,7 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
       const strippedCheck = trimmed
         .replace(/\\label\{[^}]*\}/g, '')
         .replace(/\\addcontentsline\{[^}]*\}\{[^}]*\}\{[^}]*\}/g, '')
-        .replace(/\\(maketitle|centering|noindent|thmlist|newpage|clearpage|tableofcontents)\b/g, '')
+        .replace(/\\(frontmatter|mainmatter|backmatter|maketitle|centering|noindent|thmlist|newpage|clearpage|tableofcontents)\b/g, '')
         .trim();
       if (!strippedCheck) return;
 
@@ -1144,16 +1197,16 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
         env: 'paragraph',
       });
       if (isNested) {
-        html += `<div class="tex-nested-p" data-block-id="${block.id}" data-line-start="${block.startLine}" data-line-end="${block.endLine}">${renderInline(trimmed)}</div>`;
+        chunks.push(`<div class="tex-nested-p" data-block-id="${block.id}" data-line-start="${block.startLine}" data-line-end="${block.endLine}">${renderInline(trimmed)}</div>`);
       } else {
-        html += `
+        chunks.push(`
           <div class="tex-block tex-p" data-block-id="${block.id}" data-line-start="${block.startLine}" data-line-end="${block.endLine}" data-env="paragraph">
             <div class="block-gutter-actions">
               <button class="gutter-btn" data-action="jump-source" data-line="${block.startLine}" title="定位源码 L${block.startLine}">L${block.startLine}</button>
             </div>
             <p>${renderInline(trimmed)}</p>
           </div>
-        `;
+        `);
       }
     };
 
@@ -1189,7 +1242,7 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
     const reBlankLine = /[ \t]*\n/y;
     const reHorizWs = /[ \t]+/y;
     const reMetaCmd = /\\(title|author|date|titlerunning|authorrunning|titlethanks|keywords|addcontentsline)\b/y;
-    const reSecCmd = /\\(part|section|subsection|subsubsection|paragraph)(\*?)(?:\[[^\]]*\])?\s*\{/y;
+    const reSecCmd = /\\(part|chapter|section|subsection|subsubsection|paragraph)(\*?)(?:\[[^\]]*\])?\s*\{/y;
     const reLabelAt = /\\label\{([^}]+)\}/y;
     const reBeginEnv = /\\begin\{([^}]+)\}/y;
     const reInputCmd = /\\(input|include)\{([^}]+)\}/y;
@@ -1217,6 +1270,19 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
         break;
       }
 
+      if(slides && slice.startsWith('\\frame',peekPos)){
+        const match=/^\\frame\b(?:<[^>]*>)?(?:\[[^\]]*\])?\s*\{/.exec(slice.slice(peekPos));
+        if(match){
+          const start=peekPos+match[0].length;
+          const group=readBalanced(slice,start-1);
+          if(group){
+            closeParaIfOpen();
+            const block=registerBlock({startOffset:baseOffset+peekPos,endOffset:baseOffset+group.end,env:'frame'});
+            chunks.push(slideBlock(block,'frame',group.content,baseOffset+start));
+            pos=group.end;continue;
+          }
+        }
+      }
       // 0. Skip front-matter declarations placed inside \begin{document} (already rendered in paper-header)
       reMetaCmd.lastIndex = peekPos;
       const metaCmdMatch = slice.charCodeAt(peekPos) === 92 ? reMetaCmd.exec(slice) : null;
@@ -1259,7 +1325,10 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
 
           let numberPrefix = '';
           let level = 1;
-          if (kind === 'part') {
+          if (kind === 'chapter') {
+            counters.section=counters.subsection=counters.subsubsection=0;
+            if(!starred)numberPrefix=String(++chapter);
+          } else if (kind === 'part') {
             level = 1;
             numberPrefix = '';
           } else if (kind === 'section') {
@@ -1288,6 +1357,10 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
             level = 4;
           }
 
+          if(chapter && /^(sub)*section$/.test(kind)){
+            if(numberPrefix)numberPrefix=chapter+'.'+numberPrefix;
+            level=Math.min(3,level+1);
+          }
           const renderedTitle = renderInline(rTitle.content);
           const plainTitle = rTitle.content
             .replace(/\\texorpdfstring\{([^}]*)\}\{([^}]*)\}/g, '$2')
@@ -1328,14 +1401,14 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
 
           const tag = level === 1 ? 'h2' : level === 2 ? 'h3' : level === 3 ? 'h4' : 'h5';
           const labelAttr = labelKey ? ` id="label-${escapeAttr(labelKey)}"` : '';
-          html += `
+          chunks.push(`
             <div class="tex-block tex-heading-block tex-level-${level}" data-block-id="${block.id}" data-line-start="${block.startLine}" data-line-end="${block.endLine}" data-env="${kind}"${labelAttr}>
               <div class="block-gutter-actions">
                 <button class="gutter-btn" data-action="jump-source" data-line="${block.startLine}" title="定位源码 L${block.startLine}">L${block.startLine}</button>
               </div>
               <${tag} class="tex-h${level}">${numberPrefix ? `<span class="tex-sec-num">${numberPrefix}</span> ` : ''}${renderedTitle}</${tag}>
             </div>
-          `;
+          `);
           pos = endPos;
           continue;
         }
@@ -1354,14 +1427,14 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
             env: 'displaymath',
           });
           const rawMath = slice.slice(peekPos, endPos);
-          html += `
+          chunks.push(`
             <div class="tex-block tex-math-block" data-block-id="${block.id}" data-line-start="${block.startLine}" data-line-end="${block.endLine}" data-env="displaymath">
               <div class="block-gutter-actions">
                 <button class="gutter-btn" data-action="jump-source" data-line="${block.startLine}" title="定位源码 L${block.startLine}">L${block.startLine}</button>
               </div>
               <div class="tex-math tex-math-display" data-tex="${escapeAttr(rawMath)}">${renderKatex(inner, true, macroCtx.katexMacros)}</div>
             </div>
-          `;
+          `);
           pos = endPos;
           continue;
         }
@@ -1383,9 +1456,13 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
             env: envName,
           });
 
+          if(slides && ['frame','block','alertblock','exampleblock','columns','column','onlyenv','uncoverenv'].includes(envName)){
+            chunks.push(slideBlock(block,envName,envBody,baseOffset+bodyStartLocal));
+            pos=endInfo.fullEnd;continue;
+          }
           // 3a. Abstract
           if (envName === 'abstract') {
-            html += `
+            chunks.push(`
               <section class="tex-block tex-abstract" data-block-id="${block.id}" data-line-start="${block.startLine}" data-line-end="${block.endLine}" data-env="abstract">
                 <div class="block-gutter-actions">
                   <button class="gutter-btn" data-action="jump-source" data-line="${block.startLine}" title="定位源码 L${block.startLine}">L${block.startLine}</button>
@@ -1393,7 +1470,7 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
                 <div class="tex-abstract-title">Abstract</div>
                 <div class="tex-abstract-body">${parseBlocks(envBody, baseOffset + bodyStartLocal, true)}</div>
               </section>
-            `;
+            `);
             pos = endInfo.fullEnd;
             continue;
           }
@@ -1444,7 +1521,7 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
             });
 
             const labelAttr = labelKey ? ` id="label-${escapeAttr(labelKey)}"` : '';
-            html += `
+            chunks.push(`
               <div class="tex-block tex-thm tex-thm-${def.style}" data-block-id="${block.id}" data-line-start="${block.startLine}" data-line-end="${block.endLine}" data-env="${escapeAttr(envName)}"${labelAttr}>
                 <div class="block-gutter-actions">
                   <button class="gutter-btn" data-action="jump-source" data-line="${block.startLine}" title="定位源码 L${block.startLine}">L${block.startLine}</button>
@@ -1455,7 +1532,7 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
                 </div>
                 <div class="tex-thm-body">${innerHtml}</div>
               </div>
-            `;
+            `);
             pos = endInfo.fullEnd;
             continue;
           }
@@ -1473,7 +1550,7 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
               }
             }
             const innerHtml = parseBlocks(envBody.slice(innerStart), baseOffset + bodyStartLocal + innerStart, true);
-            html += `
+            chunks.push(`
               <div class="tex-block tex-proof" data-block-id="${block.id}" data-line-start="${block.startLine}" data-line-end="${block.endLine}" data-env="proof">
                 <div class="block-gutter-actions">
                   <button class="gutter-btn" data-action="jump-source" data-line="${block.startLine}" title="定位源码 L${block.startLine}">L${block.startLine}</button>
@@ -1481,7 +1558,7 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
                 <div class="tex-proof-header"><em>${proofHeading}.</em></div>
                 <div class="tex-proof-body">${innerHtml}<span class="tex-qed" aria-label="QED">□</span></div>
               </div>
-            `;
+            `);
             pos = endInfo.fullEnd;
             continue;
           }
@@ -1516,7 +1593,7 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
                 : `\\begin{aligned}${envBody}\\end{aligned}`;
             const rawMath = slice.slice(peekPos, endInfo.fullEnd);
             const labelAttr = labelKey ? ` id="label-${escapeAttr(labelKey)}"` : '';
-            html += `
+            chunks.push(`
               <div class="tex-block tex-math-block" data-block-id="${block.id}" data-line-start="${block.startLine}" data-line-end="${block.endLine}" data-env="${escapeAttr(envName)}"${labelAttr}>
                 <div class="block-gutter-actions">
                   <button class="gutter-btn" data-action="jump-source" data-line="${block.startLine}" title="定位源码 L${block.startLine}">L${block.startLine}</button>
@@ -1526,47 +1603,47 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
                   ${eqNum ? `<span class="tex-eq-num">(${eqNum})</span>` : ''}
                 </div>
               </div>
-            `;
+            `);
             pos = endInfo.fullEnd;
             continue;
           }
 
           // 3e. Table / Figure
           if (envName === 'table' || envName === 'table*') {
-            html += renderTableEnv(envBody, block);
+            chunks.push(renderTableEnv(envBody, block));
             pos = endInfo.fullEnd;
             continue;
           }
           if (envName === 'figure' || envName === 'figure*') {
-            html += renderFigureEnv(envBody, block);
+            chunks.push(renderFigureEnv(envBody, block));
             pos = endInfo.fullEnd;
             continue;
           }
 
           // 3f. Lists
           if (envName === 'enumerate' || envName === 'itemize' || envName === 'description') {
-            html += renderListEnv(envName, envBody, baseOffset + bodyStartLocal, block);
+            chunks.push(renderListEnv(envName, envBody, baseOffset + bodyStartLocal, block));
             pos = endInfo.fullEnd;
             continue;
           }
 
           // 3g. Bibliography
           if (envName === 'thebibliography') {
-            html += renderBibliography(envBody, block);
+            chunks.push(renderBibliography(envBody, block));
             pos = endInfo.fullEnd;
             continue;
           }
 
           // 3h. Simple wrapper environments (center, quote, quotation, flushleft)
           if (['center', 'quote', 'quotation', 'flushleft', 'flushright', 'minipage'].includes(envName)) {
-            html += `<div class="tex-block tex-env-${envName}" data-block-id="${block.id}" data-line-start="${block.startLine}" data-line-end="${block.endLine}">${parseBlocks(envBody, baseOffset + bodyStartLocal, true)}</div>`;
+            chunks.push(`<div class="tex-block tex-env-${envName}" data-block-id="${block.id}" data-line-start="${block.startLine}" data-line-end="${block.endLine}">${parseBlocks(envBody, baseOffset + bodyStartLocal, true)}</div>`);
             pos = endInfo.fullEnd;
             continue;
           }
 
           // 3i. Graceful fallback for TikZ / complex / unknown environments
           const isKnownFallback = FALLBACK_ENVS.has(envName);
-          html += `
+          chunks.push(`
             <div class="tex-block tex-fallback-card" data-block-id="${block.id}" data-line-start="${block.startLine}" data-line-end="${block.endLine}" data-env="${escapeAttr(envName)}">
               <div class="block-gutter-actions">
                 <button class="gutter-btn" data-action="jump-source" data-line="${block.startLine}" title="定位源码 L${block.startLine}">L${block.startLine}</button>
@@ -1577,7 +1654,7 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
               </div>
               <pre class="tex-fallback-code">${escapeHtml(block.rawTeX)}</pre>
             </div>
-          `;
+          `);
           pos = endInfo.fullEnd;
           continue;
         }
@@ -1595,13 +1672,13 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
           endOffset: baseOffset + endPos,
           env: inpMatch[1],
         });
-        html += `
+        chunks.push(`
           <div class="tex-block tex-input-card" data-block-id="${block.id}" data-line-start="${block.startLine}" data-line-end="${block.endLine}">
             <span class="tex-input-icon">↳</span>
             <span>引入子文件：<code>${escapeHtml(target)}</code></span>
             <button class="tex-input-open-btn" data-open-input="${escapeAttr(target)}">打开子文件</button>
           </div>
-        `;
+        `);
         pos = endPos;
         continue;
       }
@@ -1619,7 +1696,7 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
     }
 
     closeParaIfOpen();
-    return html;
+    return isNested ? chunks.join('') : chunks;
   }
 
   // Render Front Matter header if \title exists
@@ -1652,10 +1729,11 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
     `;
   }
 
-  const bodyHtml = parseBlocks(cleanTex.slice(bodyStart, bodyEnd), bodyStart, false);
+  const chunks = parseBlocks(cleanTex.slice(bodyStart, bodyEnd), bodyStart);
+  if (headerHtml && !titleSlide) chunks.unshift(headerHtml);
 
   // Second pass: resolve \ref / \eqref and \cite display values now that labelMap & bibMap are complete
-  const resolvedHtml = (headerHtml + bodyHtml)
+  const resolveLinks = html => html
     .replace(
       /<a class="tex-ref" data-ref-key="([^"]+)" data-ref-eq="([01])" href="#label-[^"]+">(\(?)<span class="tex-ref-val">[^<]*<\/span>(\)?)<\/a>/g,
       (_, key, isEq, lp, rp) => {
@@ -1675,8 +1753,11 @@ export function parseLatexDocument(rawTex, projectMeta = {}) {
       }
     );
 
+  // Keep top-level boundaries so that editing one paragraph can retain other KaTeX trees.
+  const blocks = chunks.map(chunk => resolveLinks(chunk.trim()));
   return {
-    html: resolvedHtml,
+    blocks,
+    get html() { return blocks.join(''); },
     outline,
     blockMap,
     labelMap,

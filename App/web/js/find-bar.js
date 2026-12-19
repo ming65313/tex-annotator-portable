@@ -537,13 +537,7 @@ export class FindBar {
     editor.gutter.scrollTop = scrollTarget;
     editor.cursorPosEl.textContent = `行 ${lineNo}`;
 
-    const gLine = editor.gutter.querySelector(`.gutter-line[data-line="${lineNo}"]`);
-    if (gLine) {
-      gLine.classList.remove('is-jump-flash');
-      void gLine.offsetWidth;
-      gLine.classList.add('is-jump-flash');
-      setTimeout(() => gLine.classList.remove('is-jump-flash'), 1200);
-    }
+    editor.flashLine(lineNo);
     if (keepFocusOnBar) {
       activeEl.focus();
     }

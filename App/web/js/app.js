@@ -1,6 +1,6 @@
 import { Review } from './review.js';
 import { versions } from './versions.js';
-import {liveResize,highlightApplied,readerHit,selectSource,revealReader,jumpToSpan,splitControl} from './position.js';
+import {liveResize,flashAccepted,highlightApplied,readerHit,selectSource,revealReader,jumpToSpan,splitControl} from './position.js';
 let previewTimer;
 /**
  * Main Application Controller for TeX Annotator.
@@ -50,7 +50,6 @@ const el = {
   snapCountBadge: document.getElementById('snap-count-badge'),
   aiGuideBtn: document.getElementById('btn-ai-guide'),
   toggleAnnBtn: document.getElementById('btn-toggle-ann'),
-  themeBtn: document.getElementById('btn-theme'),
   leftPane: document.getElementById('left-pane'),
   readerScroll: document.getElementById('reader-scroll'),
   readerContent: document.getElementById('reader-content'),
@@ -78,9 +77,9 @@ function applyTheme(theme) {
   state.theme = theme;
   document.documentElement.dataset.theme = theme;
   localStorage.setItem('tex_ann_theme', theme);
-  const labels = { paper: '纸张', light: '纯白', dark: '深色' };
-  el.themeBtn.textContent = `主题: ${labels[theme] || theme}`;
+  document.getElementById('theme-select').value=theme;
 }
+window.applyDesktopTheme=applyTheme;
 
 function applyAnnPaneVisibility(hidden) {
   state.annPaneHidden = Boolean(hidden);
@@ -94,7 +93,7 @@ function applyAnnPaneVisibility(hidden) {
 }
 
 function updateToggleAnnButton() {
-  const count = state.annotations.length;
+  const count = annotationsPanel.data.items.filter(a=>a.status==='pending').length;
   el.toggleAnnBtn.classList.toggle('active', state.annPaneHidden);
   if (state.annPaneHidden) {
     el.toggleAnnBtn.textContent = count > 0 ? `显示审阅 (${count})` : '显示审阅';
@@ -173,8 +172,9 @@ const sourceEditor = new TexSourceEditor(el.sourceHost, {
     if (!state.currentFile || !state.fileData) return;
 
 
-    sourceEditor.saveBtn.disabled = true;
-    sourceEditor.saveBtn.textContent = '保存中...';
+    if(sourceEditor.saving||!sourceEditor.isDirty())return;
+    sourceEditor.saving=true;
+    sourceEditor._updateDirty();
     try {
       const saved = await api.saveFile(state.currentFile, newContent,state.lastSha);
       state.fileData = saved;
@@ -202,7 +202,7 @@ const sourceEditor = new TexSourceEditor(el.sourceHost, {
     } catch (err) {
       showToast(`保存失败：${err.message}`, 'error');
     } finally {
-      sourceEditor.saveBtn.textContent = '保存 (Ctrl+S)';
+      sourceEditor.saving=false;
       sourceEditor._updateDirty();
     }
   },
@@ -221,7 +221,7 @@ function clean(){
 async function loadAnnotationsForScope(){
   const data=await annotationsPanel.load(state.currentFile)
   if(!data)return
-  state.annotations=data.items.filter(a=>a.status==='pending')
+  state.annotations=data.items.filter(a=>a.file===state.currentFile&&a.status==='pending')
   state.lastAnnSha=data.revision
   el.undoBtn.disabled=!data.undo
   el.redoBtn.disabled=!data.redo
@@ -246,13 +246,23 @@ async function run(action,options={}){
     }else{
       const y=el.readerScroll.scrollTop
       const sy=sourceEditor.textarea.scrollTop,sx=sourceEditor.textarea.scrollLeft
-      if(['restore','undo','redo'].includes(action))await refreshTreeCounts(true)
-      const file=action==='restore'?state.fileData.project.mainFile:state.currentFile
-      await openFile(file)
-      el.readerScroll.scrollTop=y
-      sourceEditor.textarea.scrollTop=sy
-      sourceEditor.textarea.scrollLeft=sx
-      await refreshTreeCounts()
+      if(['restore','undo','redo','reopen'].includes(action))await refreshTreeCounts(true)
+      const accepted=action==='accept'?new Set(options.ids):null
+      const single=accepted?.size===1?annotationsPanel.data.items.find(a=>accepted.has(a.id)):null
+      const file=action==='restore'?state.fileData.project.mainFile:single?.file||state.currentFile
+      const sameFile=file===state.currentFile
+      await openFile(file,{afterAccept:action==='accept'})
+      if(sameFile){
+        el.readerScroll.scrollTop=y
+        sourceEditor.textarea.scrollTop=sy
+        sourceEditor.textarea.scrollLeft=sx
+      }
+      if(accepted&&state.viewMode!=='render'&&file===state.currentFile){
+        const changes=annotationsPanel.data.items.filter(a=>
+          accepted.has(a.id)&&a.status==='accepted'&&a.file===file&&a.location
+        ).map(a=>a.location)
+        flashAccepted(sourceEditor,changes,accepted.size>1)
+      }
     }
     return result
   }catch(err){if(document.querySelector('dialog[open]'))alert(err.message);else showToast(err.message,'error')}
@@ -267,11 +277,19 @@ const annotationsPanel=new Review(el.rightPane,{
   clean,run,toast:showToast,refresh:refreshReview,app:()=>state.appDir.replaceAll('\\','/'),
   path:()=>state.fileData.absPath,
   highlight(a){
+    if(state.viewMode==='source')return highlightApplied(el.readerContent,null,'',-1,null)
     const pos=a?.location?.pos
     const start=Number.isInteger(pos)?reviewOffset(pos):-1
     highlightApplied(el.readerContent,state.parsedDoc,state.previewText,start,a?.location?.quote)
   },
-  locate(a){
+  async locate(a){
+    if(a.file!==state.currentFile){
+      if(!clean())return
+      await openFile(a.file)
+      if(state.currentFile!==a.file)return
+      a=annotationsPanel.data.items.find(x=>x.id===a.id)
+      if(!a)return
+    }
     locateReview(a)
   }
 })
@@ -338,17 +356,83 @@ function setViewMode(mode) {
   }
 }
 
+// A newline can renumber every later block. Reuse its DOM only if the generated
+// location attributes and gutter labels are the sole differences.
+function updateBlockLocation(node, oldHtml, newHtml) {
+  const location = /data-block-id="(blk_\d+)" data-line-start="(\d+)" data-line-end="(\d+)"|data-line="(\d+)" title="定位源码 L\4">L\4<\/button>/g;
+  const changes = [];
+  const next = newHtml.replace(location, (tag, id, start, end, line) => {
+    changes.push({id,start,end,line});
+    return line ? '<gutter>' : '<position>';
+  });
+  if (!changes.length || oldHtml.replace(location, (_,id) => id ? '<position>' : '<gutter>') !== next) return false;
+  const targets = [node, ...node.querySelectorAll('[data-block-id],button[data-action="jump-source"]')];
+  if (targets.length !== changes.length) return false;
+  for (let i=0; i<targets.length; i++) {
+    const el = targets[i], {id,start,end,line} = changes[i];
+    if (line) {
+      el.dataset.line = line;
+      el.title = '定位源码 L' + line;
+      el.textContent = 'L' + line;
+    } else {
+      el.dataset.blockId = id;
+      el.dataset.lineStart = start;
+      el.dataset.lineEnd = end;
+    }
+  }
+  return true;
+}
+
+// The parser resolves numbering and references for the whole file first.
+// Replace only the changed region, keeping identical sections and math DOM intact.
+function updateReader(previous, parsed) {
+  const reader = el.readerContent;
+  const old = previous?.blocks, next = parsed.blocks;
+  if (!old || reader.childNodes.length !== old.length || reader.children.length !== old.length) {
+    reader.innerHTML = parsed.html;
+    return;
+  }
+  let start = 0, end = old.length, limit = next.length;
+  while (start < end && start < limit && old[start] === next[start]) start++;
+  while (end > start && limit > start) {
+    if (old[end-1] !== next[limit-1] &&
+        !updateBlockLocation(reader.children[end-1], old[end-1], next[limit-1])) break;
+    end--;
+    limit--;
+  }
+  if (start === end && start === limit) return;
+  const range = document.createRange();
+  range.setStart(reader, start);
+  range.setEnd(reader, end);
+  const content = range.createContextualFragment(next.slice(start, limit).join(''));
+  if (content.childNodes.length !== limit - start) {
+    reader.innerHTML = parsed.html;
+    return;
+  }
+  range.deleteContents();
+  range.insertNode(content);
+}
+
 function renderDocument() {
   if (!state.fileData) return;
-  state.previewDirty = false;
-  state.previewText=sourceEditor.getContent();
-  const parsed = parseLatexDocument(state.previewText, state.fileData.project || {});
+  clearTimeout(previewTimer);
+  const text = sourceEditor.getContent();
+  const project = state.fileData.project;
+  const previous = state.previewFile === state.currentFile ? state.parsedDoc : null;
+  if (previous && text === state.previewText && project === state.previewProject) {
+    state.previewDirty = false;
+    refreshHighlightsAndPanel();
+    return;
+  }
+  const parsed = parseLatexDocument(text, project || {});
+  updateReader(previous, parsed);
+  state.previewText = text;
+  state.previewProject = project;
+  state.previewFile = state.currentFile;
   state.parsedDoc = parsed;
-  el.readerContent.innerHTML = parsed.html;
-
-  // Render outline if active
-  if (state.navTab === 'outline') renderNavContent();
-
+  state.previewDirty = false;
+  if (state.navTab === 'outline' &&
+      JSON.stringify(previous?.outline) !== JSON.stringify(parsed.outline)) renderNavContent();
   refreshHighlightsAndPanel();
 }
 
@@ -435,13 +519,13 @@ function locateOutline(btn){
   if(!info)return
   const start=info.startOffset
   const newline=state.previewText.indexOf('\n',start)
-  const end=entry?.kind==='theorem'||info.env==='thebibliography'?
+  const end=entry?.kind==='theorem'||entry?.kind==='frame'||info.env==='thebibliography'?
     Math.min(info.endOffset,newline<0?info.endOffset:newline):info.endOffset
   el.navContent.querySelectorAll('.outline-item').forEach(item=>item.setAttribute('aria-current',String(item.dataset.blockId===info.id)))
   jump(start,end,info)
 }
 
-async function openFile(relPath, { preserveHistory = false } = {}) {
+async function openFile(relPath, { afterAccept = false } = {}) {
   if (sourceEditor.isDirty()) {
     if (!confirm('当前源码有未保存的修改，确认切换文件并丢弃未保存内容吗？')) return;
   }
@@ -465,8 +549,12 @@ async function openFile(relPath, { preserveHistory = false } = {}) {
 
     await loadAnnotationsForScope(data.annotations);
     sourceEditor.setContent(data.content, state.annotations);
-    renderDocument();
-    renderNavContent();
+    if(afterAccept && state.viewMode==='source' && state.previewFile===data.path && state.navTab!=='outline'){
+      clearTimeout(previewTimer);
+      state.previewDirty=true;
+      refreshHighlightsAndPanel();
+    }else renderDocument();
+    if (state.navTab === "files" && !afterAccept) renderNavContent();
     refreshTreeCounts();
     updateSnapshotBadge();
     el.readerScroll.scrollTop = 0;
@@ -480,15 +568,18 @@ async function openFile(relPath, { preserveHistory = false } = {}) {
 function startWatchingFile() {
   if (state.watchTimer) clearInterval(state.watchTimer);
   state.watchTimer = setInterval(async () => {
-    if (!state.currentFile || state.isRestoringHistory || document.querySelector('dialog[open]')) return;
+    if (document.hidden || !state.currentFile || state.isRestoringHistory || document.querySelector('dialog[open]')) return;
     try {
-      const st = await api.watchFile(state.currentFile);
+      const file = state.currentFile;
+      const st = await api.watchFile(file);
+      if (state.isRestoringHistory || file !== state.currentFile) return;
       const texChanged = Boolean(st.sha256 && st.sha256 !== state.lastSha);
       const annChanged = (st.annSha256 || '') !== state.lastAnnSha;
 
       if (texChanged && !sourceEditor.isDirty()) {
         const scrollTop = el.readerScroll.scrollTop;
-        const data = await api.getFile(state.currentFile);
+        const data = await api.getFile(file);
+        if (state.isRestoringHistory || file !== state.currentFile || sourceEditor.isDirty()) return;
         state.fileData = data;
         state.lastSha = data.sha256;
         state.lastAnnSha = data.annSha256 || '';
@@ -502,7 +593,7 @@ function startWatchingFile() {
         await loadAnnotationsForScope();
         refreshHighlightsAndPanel();
         refreshTreeCounts();
-        showToast(`审阅已实时同步（共 ${state.annotations.length} 条）`);
+        showToast(`审阅已实时同步（共 ${annotationsPanel.data.items.filter(a=>a.status==="pending").length} 条）`);
       }
     } catch {
       // ignore transient watch errors
@@ -704,11 +795,28 @@ el.readerContent.addEventListener('mouseout', (e) => {
   }
 });
 
-liveResize(el.splitHandle,rect=>{
-  const right=el.rightPane.getBoundingClientRect().right-rect.width/2
-  const size=x=>Math.max(300,Math.min(640,Math.round(right-x)))
-  return x=>{el.rightPane.style.width=size(x)+'px'}
-})
+// Side panes share the same inexpensive drag preview as the reader/source split.
+function sideDivider(handle,pane,left){
+  const min=left?148:225,max=left?520:640;
+  function set(px){
+    pane.style.width=px==null?'':Math.round(Math.min(max,Math.max(min,px)))+'px';
+  }
+  liveResize(handle,rect=>{
+    const center=rect.left+rect.width/2, width=pane.getBoundingClientRect().width;
+    return x=>set(width+(left?1:-1)*(x-center));
+  });
+  handle.ondblclick=()=>set(null);
+  handle.onkeydown=e=>{
+    if(!['ArrowLeft','ArrowRight','Home','End','Enter'].includes(e.key))return;
+    e.preventDefault();
+    const delta=(e.key==='ArrowRight'?1:-1)*(left?1:-1)*(e.shiftKey?40:12);
+    set(e.key==='Enter'?null:e.key==='Home'?min:e.key==='End'?max:pane.offsetWidth+delta);
+  };
+  new ResizeObserver(()=>handle.setAttribute('aria-valuenow',pane.offsetWidth)).observe(pane);
+  handle.setAttribute('aria-valuemin',min);handle.setAttribute('aria-valuemax',max);
+}
+sideDivider(document.getElementById('nav-divider'),el.navSidebar,true);
+sideDivider(el.splitHandle,el.rightPane,false);
 
 // Top Bar Controls
 el.navToggleBtn.addEventListener('click', () => {
@@ -811,6 +919,11 @@ el.toggleAnnBtn.addEventListener('click', () => {
 window.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && !e.altKey) {
     const k = e.key.toLowerCase();
+    if(k==='s'&&!e.shiftKey){
+      e.preventDefault();
+      if(!e.repeat&&!document.querySelector('dialog[open]'))sourceEditor.saveBtn.click();
+      return;
+    }
     if (k === 'f' || k === 'h') {
       if (!state.currentFile) return;
       e.preventDefault();
@@ -831,20 +944,11 @@ window.addEventListener('keydown', (e) => {
 });
 
 window.canLeave = () => !sourceEditor.isDirty();
-el.themeBtn.addEventListener('click', () => {
-  const order = ['paper', 'light', 'dark'];
-  const next = order[(order.indexOf(state.theme) + 1) % order.length];
-  applyTheme(next);
-});
-
-document.getElementById('file-location').onclick=async()=>{
-  try{await api.work({action:'fileLocation',file:state.currentFile})}catch(e){alert(e.message)}
-}
 el.wsChangeBtn.onclick = () => chrome.webview.postMessage('folder');
 
 window.saveLayout = () => JSON.stringify({
   font: document.getElementById('paper-font').value, mode: state.viewMode, theme: state.theme, hidden: state.annPaneHidden,
-  readerShare:divider.get(),width: el.rightPane.style.width, collapsed: el.navSidebar.classList.contains('collapsed'),
+  readerShare:divider.get(),navWidth:el.navSidebar.style.width,width: el.rightPane.style.width, collapsed: el.navSidebar.classList.contains('collapsed'),
   tab: state.navTab, file: state.currentFile, y: el.readerScroll.scrollTop,
   sourceY: document.querySelector('.source-textarea')?.scrollTop || 0
 });
@@ -858,7 +962,7 @@ window.addEventListener('katex-ready', () => {
 
 // Boot
 async function boot() {
-  applyTheme(state.theme);
+  applyTheme(window.desktopTheme || state.theme);
   applyAnnPaneVisibility(state.annPaneHidden);
   setViewMode('render');
 
@@ -884,12 +988,14 @@ async function boot() {
     if (initialTarget) {
       await openFile(initialTarget);
       const layout = window.savedLayout || {};
-      applyTheme(layout.theme || 'paper');
+      if(!window.desktopTheme)applyTheme(layout.theme || state.theme);
       const font = document.getElementById('paper-font');
       font.value = layout.font || '16';
       font.oninput();
+      commitFont();
       applyAnnPaneVisibility(!!layout.hidden);
       divider.set(layout.readerShare||50)
+      if(layout.navWidth)el.navSidebar.style.width=layout.navWidth;
       if (layout.width) el.rightPane.style.width = layout.width;
       el.navSidebar.classList.toggle('collapsed', !!layout.collapsed);
       if(layout.tab==='outline') document.querySelector('[data-nav-tab="outline"]').click();
@@ -909,7 +1015,7 @@ async function boot() {
 
 const settings = document.getElementById('settings');
 const preferences=document.getElementById('preferences');
-document.getElementById('compact-settings').onclick=()=>preferences.click();
+
 document.addEventListener('keydown',event=>{
   if(event.ctrlKey && event.key===',' && !event.altKey && !event.shiftKey){
     event.preventDefault();
@@ -918,13 +1024,79 @@ document.addEventListener('keydown',event=>{
 });
 preferences.onclick=()=>{
   document.getElementById('theme-select').value=state.theme;
-  document.getElementById('project-location').textContent=state.workspaceRoot;
   settings.showModal();
 };
-document.getElementById('theme-select').onchange=e=>applyTheme(e.target.value);
+document.getElementById('theme-select').onchange=e=>{
+  applyTheme(e.target.value);
+  chrome.webview.postMessage('theme:'+e.target.value);
+};
 const paperFont=document.getElementById('paper-font');
 paperFont.oninput=()=>{
   document.getElementById('font-value').textContent=paperFont.value+' px';
-  document.getElementById('reader-content').style.fontSize=paperFont.value+'px';
+  document.getElementById('font-sample').style.fontSize=paperFont.value+'px';
 };
+function commitFont(){
+  const paper=document.getElementById('reader-content'), scroller=el.readerScroll;
+  const size=paperFont.value+'px';
+  if(paper.style.fontSize===size)return;
+  // The modal obscures hit testing. Find the first visible block by its bounds.
+  let anchor=null;
+  if(scroller.scrollTop>0&&scroller.clientHeight){
+    const edge=scroller.getBoundingClientRect().top+12;
+    const blocks=paper.children;
+    let lo=0,hi=blocks.length;
+    while(lo<hi){
+      const mid=(lo+hi)>>1;
+      if(blocks[mid].getBoundingClientRect().bottom<=edge)lo=mid+1;
+      else hi=mid;
+    }
+    anchor=blocks[lo];
+  }
+  const top=anchor?.getBoundingClientRect().top;
+  paper.style.fontSize=size;
+  if(anchor)scroller.scrollTop+=anchor.getBoundingClientRect().top-top;
+}
+paperFont.onchange=commitFont;
+settings.addEventListener('close',commitFont);
 boot();
+
+// The companion keeps immutable reading editions. Only relative project paths cross the bridge.
+function pdfLink(path,entry,fresh=false,locate=true){
+ const line=sourceEditor.textarea.value.slice(0,sourceEditor.textarea.selectionStart).split('\n').length
+ chrome.webview.postMessage('reader:'+JSON.stringify({path,entry,fresh,line:locate?line:0,file:state.currentFile}))
+}
+compileModal.onCompiled=(res,fresh,send)=>{
+ const entry=res.compiledFile
+ localStorage.setItem('last-pdf:'+entry,res.pdfRelPath)
+ if(state.currentFile===entry)state.fileData.pdfRelPath=res.pdfRelPath
+ if(fresh||send){compileModal.close();pdfLink(res.pdfRelPath,entry,fresh,false)}
+}
+document.getElementById('pdf-link').onclick=()=>{
+ if(!state.currentFile||!clean())return
+ const entry=state.fileData.project?.mainFile||state.currentFile
+ const path=localStorage.getItem('last-pdf:'+entry)||(entry===state.currentFile&&state.fileData.pdfRelPath)||entry.replace(/\.tex$/i,'.pdf')
+ pdfLink(path,entry)
+}
+window.receivePdfLocation=async req=>{
+ if(!window.projectReady)return false
+ if(state.viewMode!=='source')setViewMode('source')
+ if(req.file!==state.currentFile){
+  if(!clean())return true
+  await openFile(req.file)
+ }
+ if(state.currentFile!==req.file)return true
+ sourceEditor.jumpToLine(Math.max(1,Number(req.line)||1))
+ if(req.round){
+  applyAnnPaneVisibility(false)
+  const [rid,item]=req.round.split('@')
+  annotationsPanel.tab='pending';annotationsPanel.held=null;annotationsPanel.selected.clear()
+  await refreshReview()
+  const target=annotationsPanel.data.items.find(a=>a.batch===rid&&(!item||a.id===item))
+  if(target){
+   annotationsPanel.tab=target.status
+   annotationsPanel.active=null
+   annotationsPanel.choose(target)
+  }else showToast('该建议已移除','error')
+ }
+ return true
+}

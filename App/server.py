@@ -244,7 +244,7 @@ def make_handler(state: AppState):
                             if cand.is_file():
                                 target_tex = cand
                     state.prefs.update(compileRecipe=recipe)
-                    result = compile_tex(target_tex, recipe_id=recipe)
+                    result = compile_tex(target_tex, recipe_id=recipe, new_version=bool(body.get("newVersion")))
                     if result.get("pdfExists"):
                         result["pdfRelPath"] = state.ws.to_rel(Path(result["pdfAbsPath"]))
                     else:

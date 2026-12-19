@@ -77,7 +77,7 @@ APP_FILES = """
 TeXAnnotator.exe desktop.py server.py AI_ANNOTATION_GUIDE.md scripts/ai_annotate.py
 backend/__init__.py backend/annotations.py backend/compiler.py backend/history.py
 backend/prefs.py backend/tex_meta.py backend/workspace.py
-web/home.html web/home.js web/home.css web/index.html web/styles.css web/desktop.css web/review.css
+web/home.html web/templates.js web/home.js web/home.css web/index.html web/styles.css web/desktop.css web/review.css
 web/js/api.js web/js/app.js web/js/compile-modal.js web/js/editor.js web/js/find-bar.js
 web/js/position.js web/js/review.js web/js/tex-parser.js web/js/versions.js
 """.split()

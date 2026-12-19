@@ -1250,10 +1250,19 @@ mark.ann-highlight.is-resolved {
   border-radius: 3px;
 }
 
-.gutter-line.is-jump-flash {
-  background: var(--accent);
+/* Keep the whole flash inside a fixed, single-row paint area. */
+.gutter-line > span {
+  display: inline-block;
+  vertical-align: top;
+  padding-inline: 3px;
+  margin-inline: -3px;
+  border-radius: 3px;
+  contain: paint;
+}
+
+.gutter-line > .is-jump-flash {
+  background-color: var(--accent);
   color: #fff;
-  font-weight: 700;
 }
 
 .gutter-line.has-ann {

@@ -205,13 +205,24 @@ def _extract_diagnostics(log_text: str) -> list[dict[str, Any]]:
     return diags[:40]
 
 
-def compile_tex(tex_file: Path, recipe_id: str = "auto", timeout_per_step: int = 120) -> dict[str, Any]:
+def compile_tex(tex_file: Path, recipe_id: str = "auto", timeout_per_step: int = 120, new_version: bool = False) -> dict[str, Any]:
     """Run the selected LaTeX compilation recipe on tex_file."""
     tex_file = tex_file.resolve()
     if not tex_file.is_file():
         raise FileNotFoundError(f"TeX file not found: {tex_file}")
 
     actual_recipe, steps = _build_steps(recipe_id, tex_file)
+    pdf_path = tex_file.with_suffix('.pdf')
+    if new_version:
+        version=1
+        while True:
+            stem=tex_file.stem+'_v'+str(version)
+            if not any(tex_file.with_name(stem+suffix).exists() for suffix in ('.pdf','.tex','.synctex.gz','.aux','.log')):break
+            version+=1
+        pdf_path=tex_file.with_name(stem+'.pdf')
+        for cmd in steps:
+            if cmd[0] in ('bibtex','biber'):cmd[-1]=stem
+            else:cmd.insert(-1,'-jobname='+stem)
     tools = detect_installed_tools()
     for cmd in steps:
         if not tools.get(cmd[0]):
@@ -256,7 +267,6 @@ def compile_tex(tex_file: Path, recipe_id: str = "auto", timeout_per_step: int =
 
     elapsed = round(time.monotonic() - started, 2)
     full_log = "\n".join(logs)
-    pdf_path = tex_file.with_suffix(".pdf")
     pdf_exists = pdf_path.is_file()
     diags = _extract_diagnostics(full_log)
 

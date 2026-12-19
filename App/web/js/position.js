@@ -208,25 +208,69 @@ function flashRects(host,rects,dx=0,dy=0){
     setTimeout(()=>mark.remove(),1750)
   }
 }
-function showSource(editor,start,end){
+// A line jump has no exact end position, so mark only its first visual row.
+export function flashSourceText(ta,start,end){
+  const rects=end>start?mirror(ta,node=>{
+    const boxes=Array.from(rangeAt(node,start,end-start).getClientRects())
+    return boxes.filter(r=>r.width>0 && Math.abs(r.top-boxes[0].top)<1)
+  }):[]
+  pulseSource(ta,rects)
+}
+function pulseSource(ta,rects,dx=0,dy=0){
+  flashRects(ta.parentElement,rects,dx,dy)
+  ta._pulseTop=ta.scrollTop
+  ta._pulseLeft=ta.scrollLeft
+}
+// Source offsets from the history service count Unicode code points.
+export function flashAccepted(editor,changes,batch=false){
+  const ta=editor.textarea,text=ta.value
+  const spans=[]
+  let point=0,unit=0
+  for(const {pos,quote} of changes.sort((a,b)=>a.pos-b.pos)){
+    if(!Number.isInteger(pos)||pos<0||typeof quote!=='string')continue
+    while(point<pos&&unit<text.length){
+      unit+=text.codePointAt(unit)>65535?2:1
+      point++
+    }
+    if(point===pos&&text.startsWith(quote,unit))spans.push([unit,quote.length])
+  }
+  if(!spans.length||!ta.clientWidth)return
+  const [start,length]=spans[0]
+  if(!batch&&spans.length===1){
+    showSource(editor,start,start+length,true)
+    return
+  }
+  // For a batch keep the viewport still and measure all visible edits together.
+  const rects=mirror(ta,(node,box)=>{
+    const visible=[]
+    for(const [at,size] of spans){
+      for(const r of rangeAt(node,at,size).getClientRects()){
+        if(r.bottom>box.top&&r.top<box.bottom)visible.push(r)
+      }
+    }
+    return visible
+  })
+  pulseSource(ta,rects)
+}
+function showSource(editor,start,end,afterAccept=false){
   const ta=editor.textarea
   const line=ta.value.slice(0,start).split('\n').length
   const selected=mirror(ta,(node,box)=>{
-    const range=rangeAt(node,start,Math.max(1,end-start))
+    const range=rangeAt(node,start,afterAccept?end-start:Math.max(1,end-start))
     const rects=Array.from(range.getClientRects())
     const r=rects[0]||range.getBoundingClientRect()
-    const top=ta.scrollTop+r.top-box.top-box.height*.32
+    const visible=afterAccept&&r.top>=box.top+4&&r.bottom<=box.bottom-4
+    const top=visible?ta.scrollTop:ta.scrollTop+r.top-box.top-box.height*.32
     const left=r.left<box.left+4||r.left>box.right-12?ta.scrollLeft+r.left-box.left-box.width*.25:ta.scrollLeft
-    return {rects,top,left,oldY:node.parentNode.scrollTop,oldX:node.parentNode.scrollLeft}
+    return {top,left,rects,oldX:node.parentNode.scrollLeft,oldY:node.parentNode.scrollTop}
   })
   ta.scrollTop=selected.top
   ta.scrollLeft=selected.left
   editor.gutter.scrollTop=ta.scrollTop
   ta.setSelectionRange(start,start)
   editor.cursorPosEl.textContent='行 '+line+', 列 '+(start-ta.value.lastIndexOf('\n',start-1))
-  flashRects(ta.parentElement,selected.rects,selected.oldX-ta.scrollLeft,selected.oldY-ta.scrollTop)
-  const number=editor.gutter.querySelector('[data-line="'+line+'"]')
-  number?.animate([{background:'#ffbb4c',color:'#2b2817'},{background:'transparent'}],1400)
+  editor.flashLine(line)
+  pulseSource(ta,selected.rects,selected.oldX-ta.scrollLeft,selected.oldY-ta.scrollTop)
 }
 // Paint the committed result without changing selection, layout or scroll position.
 export function highlightApplied(reader,parsed,text,start,quote){

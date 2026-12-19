@@ -27,20 +27,94 @@ class Desktop : Form {
     string LayoutFile {get { return Path.Combine(Folder,"layout.json"); }}
     [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
-    [STAThread] static void Main(){
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd,int attr,ref int value,int size);
+    static string palette="paper";
+    static string ThemeFile {get{return Path.Combine(data,"theme.txt");}}
+    static bool ValidTheme(string value){return value=="light"||value=="paper"||value=="dark";}
+    void PaintCaption(){
+        if(IsDisposed||!IsHandleCreated)return;
+        int dark=palette=="dark"?1:0;
+        Color surface=dark==1?Color.FromArgb(24,28,36):palette=="light"?Color.FromArgb(248,250,252):Color.FromArgb(246,242,231);
+        BackColor=surface;
+        int color=ColorTranslator.ToWin32(surface),text=ColorTranslator.ToWin32(dark==1?Color.WhiteSmoke:Color.FromArgb(31,47,48));
+        if(SystemInformation.HighContrast)return;
+        DwmSetWindowAttribute(Handle,20,ref dark,4);
+        DwmSetWindowAttribute(Handle,35,ref color,4);
+        DwmSetWindowAttribute(Handle,36,ref text,4);
+    }
+    async Task SyncTheme(){
+        PaintCaption();
+        if(ready&&!IsDisposed)await view.ExecuteScriptAsync("window.desktopTheme='"+palette+"';document.documentElement.dataset.theme=window.desktopTheme; if(window.applyDesktopTheme)window.applyDesktopTheme(window.desktopTheme)");
+    }
+    static async Task SetTheme(string value){
+        if(!ValidTheme(value))return;
+        palette=value;
+        var all=new List<Desktop>(windows.Values);
+        if(library!=null)all.Add(library);
+        await Task.WhenAll(all.ConvertAll(w=>w.SyncTheme()));
+        File.WriteAllText(ThemeFile,palette);
+    }
+    [STAThread] static void Main(string[] args){
         SetProcessDPIAware();
         Application.EnableVisualStyles();
         Directory.CreateDirectory(data);
+        try{string saved=File.ReadAllText(ThemeFile).Trim();if(ValidTheme(saved))palette=saved;}catch(IOException){}
+        if(args.Length==1&&args[0].StartsWith("pdf:")){
+            string raw=Encoding.UTF8.GetString(Convert.FromBase64String(args[0].Substring(4)));
+            string tmp=Path.Combine(data,Guid.NewGuid().ToString("N"));
+            File.WriteAllText(tmp,raw);File.Move(tmp,tmp+".pdfjump");
+        }
         bool first;
         wake = new EventWaitHandle(false, EventResetMode.AutoReset,
             "Local\\TeXAnnotatorDesktop"+data.ToLowerInvariant().GetHashCode(),out first);
         if(!first){wake.Set();return;}
-        ShowLibrary();
+        ReceivePdf();
         ThreadPool.RegisterWaitForSingleObject(wake,delegate(object o,bool timed){
             try{ Desktop w = library ?? new List<Desktop>(windows.Values)[0];
-                 w.BeginInvoke(new Action(ShowLibrary)); }catch{}
+                 w.BeginInvoke(new Action(ReceivePdf)); }catch{}
         },null,-1,false);
         Application.Run();
+    }
+    static void ReceivePdf(){
+        bool handled=false;
+        foreach(string path in Directory.GetFiles(data,"*.pdfjump")){
+            try{
+                var info=json.Deserialize<Dictionary<string,object>>(File.ReadAllText(path));
+                File.Delete(path);
+                string key=(string)info["project"];
+                if(!System.Text.RegularExpressions.Regex.IsMatch(key,"^[a-f0-9]{12}$")||!File.Exists(Path.Combine(data,"Projects",key,"meta.json")))continue;
+                if(!windows.ContainsKey(key))windows[key]=new Desktop(key);
+                windows[key].ReceiveLocation(info);handled=true;
+            }catch(Exception e){MessageBox.Show(e.Message);}
+        }
+        if(!handled)ShowLibrary();
+    }
+    async void ReceiveLocation(Dictionary<string,object> info){
+        try{
+            RaiseWindow();WindowState=FormWindowState.Normal;
+            var area=Screen.FromPoint(new Point(Convert.ToInt32(info["screen"]),Convert.ToInt32(info["top"]))).WorkingArea;
+            MinimumSize=new Size(560,460);
+            Bounds=new Rectangle(area.Left+area.Width/2,area.Top,area.Width-area.Width/2,area.Height);
+            for(int i=0;i<100&&!IsDisposed;i++){
+                if(ready&&await view.ExecuteScriptAsync("window.projectReady===true")=="true"){
+                    await view.ExecuteScriptAsync("window.receivePdfLocation("+json.Serialize(info)+")");return;
+                }
+                await Task.Delay(120);
+            }
+        }catch(Exception e){if(!IsDisposed)Error(e);}
+    }
+    void OpenPdf(string request){
+        var q=json.Deserialize<Dictionary<string,object>>(request);
+        var path=Path.GetFullPath(Path.Combine(paper,(string)q["path"]));
+        if(!path.StartsWith(paper.TrimEnd('\\')+"\\",StringComparison.OrdinalIgnoreCase)||!path.EndsWith(".pdf",StringComparison.OrdinalIgnoreCase)||!File.Exists(path))throw new Exception("请先编译 PDF。");
+        var install=Directory.GetParent(app.TrimEnd('\\'));
+        var exe=Path.Combine(install.Parent.FullName,"pdf-annotator","PDFAnnotator.exe");
+        if(!File.Exists(exe))throw new Exception("请将 PDF Annotator 放在同级的 pdf-annotator 文件夹。");
+        q["path"]=path;q["project"]=id;q["name"]=Text.Split('·')[0].Trim();
+        q["edition"]=install.Name.EndsWith("-desktop")?"desktop":"portable";
+        string token=Convert.ToBase64String(Encoding.UTF8.GetBytes(json.Serialize(q)));
+        if(!testing)Process.Start(new ProcessStartInfo(exe,"link:"+token){WorkingDirectory=Path.GetDirectoryName(exe),UseShellExecute=false});
     }
     static void ShowLibrary(){
         if(library==null) library=new Desktop(null);
@@ -71,7 +145,7 @@ class Desktop : Form {
         BackColor=Color.WhiteSmoke;
         view.Dock=DockStyle.Fill;
         Controls.Add(view);
-        Shown+=async delegate {try {await Init();}catch(Exception e){Error(e);approved=true;Close();}};
+        Shown+=async delegate {try {PaintCaption();await Init();}catch(Exception e){Error(e);approved=true;Close();}};
         Activated+=delegate {if(id==null && ready) RefreshLibrary();};
         FormClosing+=CheckClose;
         FormClosed+=delegate {
@@ -136,9 +210,11 @@ class Desktop : Form {
         core.Settings.IsStatusBarEnabled=false;
         core.NewWindowRequested+=(s,e)=>{e.Handled=true;};
         core.WebMessageReceived+=Message;
+        await core.AddScriptToExecuteOnDocumentCreatedAsync("window.desktopTheme='"+palette+"';");
         core.NavigationCompleted+=async (s,e)=>{
             Trace("nav "+e.WebErrorStatus); ready=e.IsSuccess;
             if(!ready){Error(new Exception("窗口加载失败 "+e.WebErrorStatus));return;}
+            await SyncTheme();
             if(id==null) RefreshLibrary();
             if(testing) await Smoke();
         };
@@ -184,6 +260,8 @@ class Desktop : Form {
             if(id!=null){
                 string msg=e.TryGetWebMessageAsString();
                 if(msg.StartsWith("{")){await Forward(msg);return;}
+                if(msg.StartsWith("reader:")){OpenPdf(msg.Substring(7));return;}
+                if(msg.StartsWith("theme:")){await SetTheme(msg.Substring(6));return;}
                 if(msg=="home")ShowLibrary();
                 if(msg=="folder")Process.Start("explorer.exe","\""+paper+"\"");
                 return;
@@ -217,7 +295,7 @@ class Desktop : Form {
                 await view.ExecuteScriptAsync("finish()");
                 RefreshLibrary();
             }
-        }catch(Exception ex){if(!IsDisposed){Error(ex);var reset=view.ExecuteScriptAsync("unlock()");}}
+        }catch(Exception ex){if(!IsDisposed){Error(ex);if(id==null){var reset=view.ExecuteScriptAsync("unlock()");}}}
     }
     async Task Smoke(){
         await Task.Delay(1400);
@@ -230,11 +308,11 @@ class Desktop : Form {
             await view.ExecuteScriptAsync("document.querySelectorAll('.open')[1]?.click()");
             await Task.Delay(6500);
         }else{
-            Trace("preferences "+await view.ExecuteScriptAsync("(()=>{const nav=document.querySelector('#nav-sidebar'),btn=document.querySelector('#btn-toggle-nav'),dlg=document.querySelector('#settings');const old=nav.classList.contains('collapsed');if(old)btn.click();const prefs=document.querySelector('#preferences');const a=prefs.offsetWidth>0;prefs.click();const b=dlg.open;dlg.close();btn.click();const gear=document.querySelector('#compact-settings');const c=gear.offsetWidth>0;gear.click();const d=dlg.open;dlg.close();if(!old)btn.click();return [a,b,c,d]})()"));
+            Trace("preferences "+await view.ExecuteScriptAsync("(()=>{const nav=document.querySelector('#nav-sidebar'),btn=document.querySelector('#btn-toggle-nav'),dlg=document.querySelector('#settings');const old=nav.classList.contains('collapsed');if(old)btn.click();const prefs=document.querySelector('#preferences');const a=prefs.offsetWidth>0;prefs.click();const b=dlg.open;dlg.close();btn.click();const gear=document.querySelector('.topbar #preferences');const c=gear.offsetWidth>0;gear.click();const d=dlg.open;dlg.close();if(!old)btn.click();return [a,b,c,d]})()"));
             await view.ExecuteScriptAsync(File.ReadAllText(Path.Combine(app,"test-position.js")));
             await Task.Delay(1300);
             Trace("mapping "+await view.ExecuteScriptAsync("window.mapResults"));
-            await view.ExecuteScriptAsync("document.querySelector('[data-mode=source]').click(); const ta=document.querySelector('.source-textarea');ta.value+='% "+id+"';ta.dispatchEvent(new Event('input'));document.querySelector('[data-act=save]').click()");
+            await view.ExecuteScriptAsync("document.querySelector('[data-mode=source]').click(); const ta=document.querySelector('.source-textarea');ta.value+='% "+id+"';ta.dispatchEvent(new Event('input'));ta.dispatchEvent(new KeyboardEvent('keydown',{key:'s',ctrlKey:true,bubbles:true,cancelable:true}))");
             await Task.Delay(900);
             Trace("saved "+File.ReadAllText(Path.Combine(paper,"main.tex")).Contains(id)+" "+await view.ExecuteScriptAsync("window.canLeave()"));
             if(!File.ReadAllText(Path.Combine(paper,"main.tex")).Contains(id))approved=true;

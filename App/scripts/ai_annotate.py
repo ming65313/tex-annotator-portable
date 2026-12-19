@@ -27,15 +27,19 @@ def main():
     h=desktop.History(path.parent,root,meta)
     with h.lock(cli=True):
         if args.command=='list':
-            result=[r for r in h.rounds if r['file']==rel and (not args.round or r['id']==args.round)]
+            groups=[r for r in h.rounds if r['file']==rel]
+            result=[r for r in groups if r['id']==args.round] if args.round else [a for r in groups for a in r['items']]
         else:
-            if not args.round:raise ValueError('请指定 --round 轮次编号')
             if args.command=='batch':
                 raw=sys.stdin.buffer.read() if args.stdin else Path(args.input).read_bytes()
                 items=json.loads(raw.decode('utf-8-sig'))
             else:
                 items=[vars(args)]
-            result=h.append(args.round,rel,items)
+            if args.round:
+                result=h.append(args.round,rel,items)
+            else:
+                batch=h.submit('AI 审读',{rel:items})[rel]
+                result=[a['id'] for a in batch['items']]
         print(json.dumps(result,ensure_ascii=False,indent=2))
 
 if __name__=='__main__':
